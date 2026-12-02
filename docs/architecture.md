@@ -68,7 +68,7 @@ A record matches when it contains at least 60% of the distinct query words, roun
 | 4 or 5 | 3 |
 | 6 | 4 |
 | 7 or 8 | 5 |
-| 10 | 6 |
+| 9 or 10 | 6 |
 
 Words that share a Porter stem, such as `print` and `prints`, count as one word. FTS5 already stores them as one term. Counting both lets an off-topic record qualify on half the evidence. A hyphenated word counts as one word and matches as a phrase. Operators and wildcards in a query are plain text.
 

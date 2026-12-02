@@ -159,6 +159,8 @@ describe("search counts", () => {
     const empty = await callSearch(DB, { query: "zebra submarines telescope" });
     expect(empty.memories).toEqual([]);
     expect(empty.note).toContain("at least 2 of the 3 distinct query words");
+    // The script is not on PATH; install.sh puts it here.
+    expect(empty.note).toContain("python3 ~/.claude/commands/recall-cli.py find");
     await callSearch(DB, { query: "watering", status: "Candidate" });
     const scoped = await callSearch(DB, { query: "watering", project: "apps/unknown" });
     expect(scoped.note).toContain("in the requested project");
