@@ -120,7 +120,8 @@ LEADING_REMINDERS = re.compile(
 def typed_text(text: str) -> str:
     """The part of a user turn its sender wrote, or "" if an agent wrote it.
 
-    Used by the extractor and the prompt hook, so both drop the same shapes.
+    Used by the extractor (signals and reply pairs) and the prompt hook, so all
+    of them drop the same shapes.
     Wording is the only evidence the hook gets. The extractor also checks who
     sent the turn: see claude_turn_is_typed and codex_subagent_kind.
     """
@@ -891,10 +892,11 @@ def iter_pairs(session_file: Path):
             pending_assistant = text.strip()
             pending_ts = timestamp
             continue
-        if role == "user" and pending_assistant:
+        text = typed_text(text)
+        if role == "user" and pending_assistant and text:
             yield (
                 redact_secrets(pending_assistant),
-                redact_secrets(text.strip()),
+                redact_secrets(text),
                 pending_ts,
             )
             pending_assistant = None
@@ -1184,13 +1186,17 @@ def agent_written_rows(conn: sqlite3.Connection) -> dict[int, str]:
     for row_id, session, client, timestamp, phrase, message in rows:
         message = message or ""
         typed = typed_text(message)
+        reminder = LEADING_REMINDERS.match(message)
+        words = squash(phrase).rstrip("…")
         if client == "codex" and session in agent_runs:
             found[row_id] = f"codex {agent_runs[session]} run"
         elif client == "claude" and (session, timestamp, squash(message)[:60]) in machine_turns:
             found[row_id] = "turn sent by a program"
         elif message and not typed:
             found[row_id] = "agent or app envelope"
-        elif LEADING_REMINDERS.match(message) and squash(phrase)[:40] not in squash(typed):
+        elif reminder and words in squash(reminder[0]) and words not in squash(typed):
+            # Wholly inside the reminder. A phrase that starts there and runs on
+            # into the typed text may be his, so it stays.
             found[row_id] = "phrase from an app reminder"
     return found
 

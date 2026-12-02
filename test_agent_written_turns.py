@@ -182,6 +182,20 @@ def test_reminder_is_stripped_and_the_typed_text_survives(home):
     assert labels == {"opening-negative", "undo"}
 
 
+def test_reply_pair_is_judged_on_the_typed_text(home):
+    """A reminder in front of "no, ..." hid the correction, so the answer Nino
+    rejected was stored as one he accepted."""
+    answer = "I moved the vents to the north wall and kept the old timer running beside them, as planned."
+    path = write_claude(home, "pair", [
+        ({"type": "assistant"}, answer),
+        ({}, REMINDER + "no, leave the old one in place please"),
+        ({"type": "assistant"}, answer + " Second pass."),
+        ({}, AGENT_PROMPTS["cross-session"]),
+    ])
+    assert [follow for _, follow, _ in poe.iter_pairs(path)] == ["no, leave the old one in place please"]
+    assert poe._extract_validated_from_file(path) == []
+
+
 def test_turn_that_is_only_a_reminder_is_dropped(home):
     assert texts(write_claude(home, "s1", [({}, REMINDER)])) == []
     assert texts(write_claude(home, "s2", [({}, "<system-reminder>cut off before it closes, so revert")])) == []
@@ -210,6 +224,11 @@ def test_hook_does_not_search_on_the_reminder(home):
 
 # --- purge ------------------------------------------------------------------
 
+def row(session: str, ts: str, message: str, client: str = "claude") -> dict:
+    return {"session_id": session, "source_client": client, "timestamp": ts,
+            "signal": "correction", "label": "undo", "phrase": message, "message": message}
+
+
 def _seed_corpus(home: Path) -> sqlite3.Connection:
     """A database filled the way the old extractor filled it: every turn stored."""
     write_claude(home, "mixed", [
@@ -219,10 +238,6 @@ def _seed_corpus(home: Path) -> sqlite3.Connection:
     write_codex(home, "00000000-0000-4000-8000-000000000001", "exec", BRIEF)
     write_codex(home, "00000000-0000-4000-8000-000000000002", "vscode", CORRECTION)
     conn = poe.db_connect()
-
-    def row(session, ts, message, client="claude"):
-        return {"session_id": session, "source_client": client, "timestamp": ts,
-                "signal": "correction", "label": "undo", "phrase": message, "message": message}
 
     poe._upsert_signals(conn, [
         row("mixed", "2026-10-01T10:00:00.000Z", BRIEF),
@@ -249,6 +264,18 @@ def test_purge_lists_only_rows_shown_to_be_agent_written(home):
         f"SELECT session_id FROM voice_signals WHERE id IN ({','.join('?' * len(found))})", list(found))}
     assert sessions == {"mixed", "00000000-0000-4000-8000-000000000001", "gone-envelope", "gone-reminder"}
     assert len(found) == 4, "the typed turn in the mixed session must stay"
+
+
+def test_purge_keeps_a_phrase_that_runs_from_a_reminder_into_typed_text(home):
+    """The old extractor had no sentence break between the closing tag and a
+    typed reply, so it stored both as one phrase. The word that matched is his."""
+    typed = "please revert the greenhouse vent schedule, that was for the open day"
+    conn = poe.db_connect()
+    poe._upsert_signals(conn, [{
+        **row("gone-spanning", "2026-05-01T10:00:00.000Z", REMINDER + typed),
+        "phrase": REMINDER.strip() + "\n" + typed,
+    }])
+    assert poe.agent_written_rows(conn) == {}
 
 
 def test_purge_keeps_a_typed_turn_that_shares_its_time_with_a_machine_record(home):
