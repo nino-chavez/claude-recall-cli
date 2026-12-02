@@ -81,7 +81,7 @@ miner, extend this one instead.
 
 ## Poe — voice corpus
 
-`poe-extract.py` mines human turns from Claude Code and Codex sessions to build a queryable corpus of how you actually think, correct, and push back. Signals (corrections, preferences, rationale, rejections, declarations, approvals) are stored in the same `recall.db` under `voice_signals` + FTS5 with `source_client` provenance.
+`poe-extract.py` mines human turns from Claude Code and Codex sessions to build a queryable corpus of how you actually think, correct, and push back. Signals (corrections, preferences, rationale, rejections, declarations, approvals) are stored in the same `recall.db` under `voice_signals` + FTS5 with `source_client` provenance. A turn counts as yours only if the transcript does not say a program sent it: Codex subagents and `codex exec` workers, messages from other Claude sessions, scheduled runs, skill bodies and hook feedback are skipped.
 
 | Command | Description |
 |---------|-------------|
@@ -92,6 +92,7 @@ miner, extend this one instead.
 | `python3 poe-extract.py assemble` | Build `~/.claude/poe/stack.md` from the DB |
 | `python3 poe-extract.py query <terms>` | FTS5 search the corpus, emit a markdown block to paste as context |
 | `python3 poe-extract.py run` | extract + publish + assemble (full refresh) |
+| `python3 poe-extract.py purge-agent-rows` | Dry run: count stored signals an agent wrote, per label. `--apply` backs up the DB, deletes them, and rebuilds `stack.md`. `--also ID …` adds the turns of rows you have proven yourself and keeps them out for good |
 | `python3 poe-extract.py catchup --include-codex --include-gemini` | Idempotently ingest Claude, active/archived Codex, and retained Gemini transcripts |
 | `python3 poe-extract.py retention-report` | Dry-run watermark coverage for archived Codex transcripts; never deletes or declares archive safety |
 

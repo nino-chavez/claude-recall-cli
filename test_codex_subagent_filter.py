@@ -6,6 +6,9 @@ permission-classifier sessions plus every thread_spawn child. Their
 the parent transcript verbatim. Ingesting them filed the agent's own prose as
 Nino correcting the agent: 866 of 1008 codex rows were 40 messages replayed
 that way (measured 2026-08-26).
+
+Workers started with `codex exec` are top-level sessions, so they carry no
+subagent marker. Their source is the plain string "exec" (added 2026-12-02).
 """
 
 import importlib.util
@@ -66,9 +69,14 @@ class CodexSubagentFilterTests(unittest.TestCase):
                     [("user", "do the thing")])
         self.assertEqual(poe.codex_subagent_kind(f), "thread_spawn")
 
+    def test_exec_worker_is_identified(self):
+        f = rollout(self.dir, "e1", "exec", [("user", "do the thing")])
+        self.assertEqual(poe.codex_subagent_kind(f), "exec")
+
     def test_real_session_is_not_a_subagent(self):
-        f = rollout(self.dir, "r1", "vscode", [("user", "ship it")])
-        self.assertIsNone(poe.codex_subagent_kind(f))
+        for source in ("vscode", "cli"):
+            f = rollout(self.dir, f"r1-{source}", source, [("user", "ship it")])
+            self.assertIsNone(poe.codex_subagent_kind(f))
 
     def test_missing_source_fails_open_as_real(self):
         """An unrecognized rollout shape must not silently drop Nino's voice."""

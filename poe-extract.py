@@ -16,6 +16,7 @@ Usage:
     poe-extract.py assemble                              DB -> stack.md
     poe-extract.py query TERMS [--limit N]               FTS5 search -> markdown
     poe-extract.py run                                   extract + publish + assemble
+    poe-extract.py purge-agent-rows [--apply] [--also ID …] list (or delete) stored rows an agent wrote
     poe-extract.py init                                  ensure DB schema exists
 """
 
@@ -88,7 +89,46 @@ NOISE_PREFIXES = (
     # on the user turn. It carries the parent agent's summary, not Nino's — 10
     # of its 11 rows scored as corrections.
     "<codex_delegation>",
+    # Desktop-app sessions that start, message and wake each other. In the 30
+    # days to 2026-12-02 the prompt hook attached "past Nino signals" to 227
+    # prompts, and 158 of those prompts were <cross-session-message> envelopes.
+    "<cross-session-message",
+    "<side-sessions-event>",
+    "<ci-monitor-event>",
+    "<scheduled-task",
+    "[Cross-session ",
+    "Background (from the session that started this one)",
+    "Task (from the session that started this one)",
+    # Skill bodies and command output the harness files on the user turn.
+    "Base directory for this skill:",
+    "<local-command-stdout>",
 )
+
+# A Codex scheduled run opens with its own header. Match both lines, because
+# "Automation: ..." alone is something a person could type.
+CODEX_AUTOMATION_HEADER = re.compile(r"Automation: .*\s+Automation ID: ")
+
+# The desktop app puts its own notes in front of a turn, whoever sent it, so a
+# leading reminder says nothing about the sender. It is removed, never treated
+# as noise: hundreds of Nino's typed turns start with one. A block with no
+# closing tag is a reminder cut off by a length limit.
+LEADING_REMINDERS = re.compile(
+    r"\A(?:\s*<system-reminder>.*?(?:</system-reminder>|\Z))+", re.DOTALL
+)
+
+
+def typed_text(text: str) -> str:
+    """The part of a user turn its sender wrote, or "" if an agent wrote it.
+
+    Used by the extractor (signals and reply pairs) and the prompt hook, so all
+    of them drop the same shapes.
+    Wording is the only evidence the hook gets. The extractor also checks who
+    sent the turn: see claude_turn_is_typed and codex_subagent_kind.
+    """
+    text = LEADING_REMINDERS.sub("", text).strip()
+    if text.startswith(NOISE_PREFIXES) or CODEX_AUTOMATION_HEADER.match(text):
+        return ""
+    return text
 
 # Messages dominated by pasted logs/code/tool output are not user voice.
 # Heuristic: high ratio of non-prose characters or very long.
@@ -191,6 +231,16 @@ CREATE TABLE IF NOT EXISTS ingest_watermark (
     source_client   TEXT NOT NULL DEFAULT 'claude',
     last_mtime_ns   INTEGER NOT NULL,
     last_ingested   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Turns an agent wrote although the transcript says a person sent them, such as
+-- a brief started by a click on a suggested task. Proof is in another session, so
+-- the extractor cannot see it. purge-agent-rows --also records them here, and
+-- _upsert_signals then refuses them when a transcript is read again.
+CREATE TABLE IF NOT EXISTS agent_turns (
+    session_id      TEXT NOT NULL,
+    timestamp       TEXT NOT NULL,
+    PRIMARY KEY (session_id, timestamp)
 );
 
 -- Single-row table tracking the last successful full-sweep timestamp,
@@ -456,6 +506,23 @@ def session_id_for(session_file: Path) -> str:
     return session_file.stem
 
 
+def _read_lines(transcript: Path):
+    """Yield lines from a transcript, including one Codex has compressed."""
+    if transcript.suffix != ".zst":
+        with open(transcript, "r", errors="replace") as stream:
+            yield from stream
+        return
+    with subprocess.Popen(
+        ["zstd", "-dcq", "--", str(transcript)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, errors="replace",
+    ) as decoder:
+        try:
+            yield from decoder.stdout
+        finally:
+            decoder.kill()  # a caller that stops early must not leave it running
+
+
 # Codex writes one rollout per *agent*, not per conversation. 89% of the files
 # under ~/.codex/sessions are subagents: 454 "guardian" permission-classifier
 # sessions plus every thread_spawn child. Their `user_message` events are
@@ -465,42 +532,80 @@ def session_id_for(session_file: Path) -> str:
 # (2026-08-26: 866 of 1008 codex rows were 40 messages repeated this way.)
 #
 # session_meta.payload.source says so structurally. Real sessions carry a
-# string ("vscode"); subagents carry {"subagent": {...}}.
+# string ("vscode", "cli"); subagents carry {"subagent": {...}}.
+#
+# A worker another agent starts with `codex exec` is a third case. It is its own
+# top-level session, so its source is the plain string "exec", which read as a
+# real session: all 603 codex rows stored from 2026-09-27 to 2026-11-12 came
+# from these, 484 of them labeled correction/undo because worker briefs say not
+# to revert anyone's changes. Nobody types into one: all 2,571 exec rollouts on
+# disk on 2026-12-02 hold exactly one user message, the brief.
+#
+# thread_source is not used. "agent_created_thread" and "automation" threads are
+# opened by an agent or a schedule, but Nino replies in them.
 _CODEX_SUBAGENT_CACHE: dict[str, str | None] = {}
 
 
 def codex_subagent_kind(session_file: Path) -> str | None:
-    """Name of the subagent that owns this rollout, or None for a real session."""
+    """Kind of agent run that owns this rollout, or None for a real session."""
     key = str(session_file)
     if key in _CODEX_SUBAGENT_CACHE:
         return _CODEX_SUBAGENT_CACHE[key]
     kind: str | None = None
     try:
-        with open(session_file, "r", errors="replace") as stream:
-            for index, line in enumerate(stream):
-                if index > 20:
-                    break
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if obj.get("type") != "session_meta":
-                    continue
-                payload = obj.get("payload")
-                source = payload.get("source") if isinstance(payload, dict) else None
-                if isinstance(source, dict) and "subagent" in source:
-                    inner = source.get("subagent")
-                    if isinstance(inner, dict):
-                        kind = next(iter(inner.keys()), "subagent")
-                        if kind == "other" and isinstance(inner.get("other"), str):
-                            kind = inner["other"]
-                    else:
-                        kind = "subagent"
+        for index, line in enumerate(_read_lines(session_file)):
+            if index > 20:
                 break
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") != "session_meta":
+                continue
+            payload = obj.get("payload")
+            source = payload.get("source") if isinstance(payload, dict) else None
+            if source == "exec":
+                kind = "exec"
+            elif isinstance(source, dict) and "subagent" in source:
+                inner = source.get("subagent")
+                if isinstance(inner, dict):
+                    kind = next(iter(inner.keys()), "subagent")
+                    if kind == "other" and isinstance(inner.get("other"), str):
+                        kind = inner["other"]
+                else:
+                    kind = "subagent"
+            break
     except OSError:
         kind = None
     _CODEX_SUBAGENT_CACHE[key] = kind
     return kind
+
+
+# Who sent a user turn, as Claude Code records it. Machine senders are listed
+# rather than "human" being required: a kind this list has not met is kept,
+# because losing Nino's voice is silent and a stray agent row is not.
+CLAUDE_MACHINE_SENDERS = {
+    "peer", "plugin", "scheduled", "system", "sdk", "host_synthetic",
+    "task-notification", "task_notification",
+}
+
+
+def claude_turn_is_typed(obj: dict) -> bool:
+    """False when Claude Code's own fields say a program sent this user turn.
+
+    `origin` is present on typed turns and on messages from other sessions.
+    Turns the desktop app or a headless run sends have no `origin`, only
+    `turnOrigin`. Transcripts from before mid-2026 have neither, and pass.
+    """
+    if obj.get("isMeta") or obj.get("isCompactSummary"):
+        return False
+    origin = obj.get("origin")
+    if isinstance(origin, dict) and origin.get("kind"):
+        return origin["kind"] not in CLAUDE_MACHINE_SENDERS
+    return (
+        obj.get("entrypoint") != "sdk-cli"
+        and obj.get("turnOrigin") not in CLAUDE_MACHINE_SENDERS
+    )
 
 
 def _claude_message_text(obj: dict) -> str | None:
@@ -582,6 +687,8 @@ def iter_transcript_messages(session_file: Path):
                 event_type = obj.get("type")
                 if event_type not in {"user", "assistant"}:
                     continue
+                if event_type == "user" and not claude_turn_is_typed(obj):
+                    continue
                 text = _claude_message_text(obj)
                 if text:
                     yield timestamp, event_type, None, text
@@ -598,10 +705,8 @@ def iter_user_messages(session_file: Path):
         if role == "assistant":
             prior_assistant = text[:600]
             continue
-        text = text.strip()
+        text = typed_text(text)
         if len(text) < MIN_USER_MSG_LEN or len(text) > MAX_USER_MSG_LEN * 4:
-            continue
-        if text.startswith(NOISE_PREFIXES):
             continue
         if text.count("<") > 20 or text.count("```") > 6:
             continue
@@ -797,10 +902,11 @@ def iter_pairs(session_file: Path):
             pending_assistant = text.strip()
             pending_ts = timestamp
             continue
-        if role == "user" and pending_assistant:
+        text = typed_text(text)
+        if role == "user" and pending_assistant and text:
             yield (
                 redact_secrets(pending_assistant),
-                redact_secrets(text.strip()),
+                redact_secrets(text),
                 pending_ts,
             )
             pending_assistant = None
@@ -899,7 +1005,10 @@ def _upsert_signals(conn: sqlite3.Connection, records: list[dict]) -> int:
                 INSERT OR IGNORE INTO voice_signals
                     (session_id, source_client, project, timestamp, signal_type, label,
                      phrase, message, prior_assistant, phrase_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM agent_turns WHERE session_id = ?1 AND timestamp = ?4
+                )
                 """,
                 (
                     r["session_id"],
@@ -1039,6 +1148,130 @@ def cmd_catchup(
     # changed so the consumer never reads stale signals.
     if total_inserted > 0:
         cmd_assemble(_skip_catchup=True)
+
+
+def agent_written_rows(conn: sqlite3.Connection) -> dict[int, str]:
+    """Map the id of each voice_signals row no person typed to the proof.
+
+    Three kinds of proof, all from the source: the Codex rollout belongs to an
+    agent run, the Claude turn was sent by a program, or the stored message is
+    an envelope (or the phrase was taken from an app reminder). A row whose
+    transcript is gone and whose message has no envelope is left alone, however
+    much it reads like a brief.
+    """
+    rows = conn.execute(
+        "SELECT id, session_id, source_client, timestamp, phrase, message FROM voice_signals"
+    ).fetchall()
+    codex_sessions = {r[1] for r in rows if r[2] == "codex"}
+    claude_sessions = {r[1] for r in rows if r[2] == "claude"}
+
+    def squash(text: str) -> str:
+        return re.sub(r"\s+", " ", text).strip()
+
+    agent_runs: dict[str, str] = {}
+    for root in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR):
+        for path in root.rglob("rollout-*.jsonl*") if root.exists() else ():
+            # rollout-<timestamp>-<session id>.jsonl, plus .zst once compressed.
+            session = path.name.split(".jsonl")[0][-36:]
+            if session in codex_sessions and path.suffix in {".jsonl", ".zst"}:
+                kind = codex_subagent_kind(path)
+                if kind:
+                    agent_runs[session] = kind
+
+    # Time alone does not identify a turn: a pasted image's note is stamped with
+    # the same time as the message it came with, so the opening words count too.
+    machine_turns: set[tuple[str, str, str]] = set()
+    for path in PROJECTS_DIR.glob("*/*.jsonl") if PROJECTS_DIR.exists() else ():
+        if path.stem not in claude_sessions:
+            continue
+        for line in _read_lines(path):
+            if '"user"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "user" and not claude_turn_is_typed(obj):
+                # Stored messages are redacted, so the opening has to be as well.
+                opening = squash(redact_secrets(_claude_message_text(obj) or ""))[:60]
+                machine_turns.add((path.stem, obj.get("timestamp", ""), opening))
+
+    found: dict[int, str] = {}
+    for row_id, session, client, timestamp, phrase, message in rows:
+        message = message or ""
+        typed = typed_text(message)
+        reminder = LEADING_REMINDERS.match(message)
+        words = squash(phrase).rstrip("…")
+        if client == "codex" and session in agent_runs:
+            found[row_id] = f"codex {agent_runs[session]} run"
+        elif client == "claude" and (session, timestamp, squash(message)[:60]) in machine_turns:
+            found[row_id] = "turn sent by a program"
+        elif message and not typed:
+            found[row_id] = "agent or app envelope"
+        elif reminder and words in squash(reminder[0]) and words not in squash(typed):
+            # Wholly inside the reminder. A phrase that starts there and runs on
+            # into the typed text may be his, so it stays.
+            found[row_id] = "phrase from an app reminder"
+    return found
+
+
+def cmd_purge_agent_rows(apply: bool = False, also: list[int] | None = None) -> None:
+    """Report voice_signals rows an agent wrote; with apply, delete them.
+
+    `also` names rows proven agent-written some other way, such as a brief found
+    in an earlier session's tool call. Deleting backs the database up beside
+    itself first and rebuilds stack.md. Catch-up does not bring the rows back:
+    the extractor skips the turns agent_written_rows finds, and the turns of the
+    `also` rows are recorded in agent_turns."""
+    conn = db_connect()
+    also = also or []
+    known = {row_id for (row_id,) in conn.execute("SELECT id FROM voice_signals")}
+    if unknown := sorted(set(also) - known):
+        conn.close()
+        sys.exit(f"No such rows: {', '.join(map(str, unknown))}. Nothing was changed.")
+    found = agent_written_rows(conn)
+    for row_id in also:
+        # One turn can fill a row per label. Naming any of them takes them all.
+        for (sibling,) in conn.execute(
+            "SELECT b.id FROM voice_signals a JOIN voice_signals b ON b.session_id = a.session_id "
+            "AND b.timestamp IS a.timestamp AND b.message IS a.message WHERE a.id = ?", (row_id,)
+        ):
+            found.setdefault(sibling, "turn named with --also")
+    total: Counter = Counter()
+    removed: Counter = Counter()
+    for row_id, signal_type, label in conn.execute(
+        "SELECT id, signal_type, label FROM voice_signals"
+    ):
+        total[f"{signal_type}/{label}"] += 1
+        removed[f"{signal_type}/{label}"] += row_id in found
+    print(f"{'label':32} {'before':>7} {'agent':>7} {'after':>7}")
+    for key in sorted(total, key=lambda k: (-removed[k], k)):
+        print(f"{key:32} {total[key]:7} {removed[key]:7} {total[key] - removed[key]:7}")
+    print(f"{'total':32} {sum(total.values()):7} {len(found):7} {sum(total.values()) - len(found):7}")
+    for reason, count in Counter(found.values()).most_common():
+        print(f"  {count:5}  {reason}")
+    if not apply:
+        print("Nothing was changed. Run again with --apply to delete the agent rows.")
+    elif found:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = RECALL_DB.with_name(f"{RECALL_DB.name}.bak-{stamp}")
+        copy = sqlite3.connect(str(backup))
+        conn.backup(copy)
+        copy.close()
+        conn.executemany(
+            "INSERT OR IGNORE INTO agent_turns SELECT session_id, timestamp FROM voice_signals "
+            "WHERE id = ? AND timestamp != ''", [(i,) for i in also])
+        conn.executemany("DELETE FROM voice_signals WHERE id = ?", [(i,) for i in found])
+        conn.commit()
+        print(f"Deleted {len(found)} rows. Backup: {backup}")
+    conn.close()
+    if apply and found:
+        if len(found) < len(known):
+            cmd_assemble(_skip_catchup=True)
+        else:
+            # With no rows left, assemble would fall back to corpus.jsonl, which
+            # can still hold what was just removed.
+            STACK_PATH.unlink(missing_ok=True)
 
 
 def build_retention_report(
@@ -2418,13 +2651,13 @@ def cmd_prompt_hook() -> None:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):
         return
-    prompt = payload.get("prompt") or payload.get("user_message") or ""
-    if not prompt or len(prompt) < 20:
-        return
-    # Agent-generated prompts (task notifications, teammate messages) are not
-    # Nino's voice — don't classify, retrieve, or log them. Same catalog the
-    # bulk extractor uses, so both ingestion paths stay in sync.
-    if prompt.lstrip().startswith(NOISE_PREFIXES):
+    # Agent-generated prompts (task notifications, messages from other sessions)
+    # are not Nino's voice — don't classify, retrieve, or log them. Same rule
+    # the bulk extractor uses, so both ingestion paths stay in sync. The payload
+    # does not say who sent the prompt, so a headless run's brief with no
+    # envelope around it still gets through.
+    prompt = typed_text(payload.get("prompt") or payload.get("user_message") or "")
+    if len(prompt) < 20:
         return
 
     # Prompt-intent classification predicts elicitation shapes. The draft
@@ -3063,6 +3296,16 @@ def main() -> None:
         help="include paths and watermark evidence for covered archived files",
     )
 
+    pg = sub.add_parser(
+        "purge-agent-rows",
+        help="list stored signals an agent wrote (dry run; --apply deletes them)",
+    )
+    pg.add_argument("--apply", action="store_true", help="back up the DB, then delete the rows")
+    pg.add_argument(
+        "--also", type=int, nargs="+", metavar="ID",
+        help="rows you have proven agent-written yourself; removes their whole turns and never stores them again",
+    )
+
     sub.add_parser("enqueue", help="hook command: read stdin JSON, append transcript_path to queue")
     sub.add_parser("prompt-hook", help="UserPromptSubmit hook: emit Poe context for the prompt")
 
@@ -3118,6 +3361,8 @@ def main() -> None:
             grace_days=args.grace_days,
             list_covered=args.list_covered,
         )
+    elif args.cmd == "purge-agent-rows":
+        cmd_purge_agent_rows(apply=args.apply, also=args.also)
     elif args.cmd == "enqueue":
         cmd_enqueue()
     elif args.cmd == "prompt-hook":
