@@ -1192,7 +1192,8 @@ def agent_written_rows(conn: sqlite3.Connection) -> dict[int, str]:
             except json.JSONDecodeError:
                 continue
             if obj.get("type") == "user" and not claude_turn_is_typed(obj):
-                opening = squash(_claude_message_text(obj) or "")[:60]
+                # Stored messages are redacted, so the opening has to be as well.
+                opening = squash(redact_secrets(_claude_message_text(obj) or ""))[:60]
                 machine_turns.add((path.stem, obj.get("timestamp", ""), opening))
 
     found: dict[int, str] = {}
@@ -1230,7 +1231,12 @@ def cmd_purge_agent_rows(apply: bool = False, also: list[int] | None = None) -> 
         sys.exit(f"No such rows: {', '.join(map(str, unknown))}. Nothing was changed.")
     found = agent_written_rows(conn)
     for row_id in also:
-        found.setdefault(row_id, "named with --also")
+        # One turn can fill a row per label. Naming any of them takes them all.
+        for (sibling,) in conn.execute(
+            "SELECT b.id FROM voice_signals a JOIN voice_signals b ON b.session_id = a.session_id "
+            "AND b.timestamp IS a.timestamp AND b.message IS a.message WHERE a.id = ?", (row_id,)
+        ):
+            found.setdefault(sibling, "turn named with --also")
     total: Counter = Counter()
     removed: Counter = Counter()
     for row_id, signal_type, label in conn.execute(
@@ -1260,7 +1266,12 @@ def cmd_purge_agent_rows(apply: bool = False, also: list[int] | None = None) -> 
         print(f"Deleted {len(found)} rows. Backup: {backup}")
     conn.close()
     if apply and found:
-        cmd_assemble(_skip_catchup=True)
+        if len(found) < len(known):
+            cmd_assemble(_skip_catchup=True)
+        else:
+            # With no rows left, assemble would fall back to corpus.jsonl, which
+            # can still hold what was just removed.
+            STACK_PATH.unlink(missing_ok=True)
 
 
 def build_retention_report(
@@ -3292,7 +3303,7 @@ def main() -> None:
     pg.add_argument("--apply", action="store_true", help="back up the DB, then delete the rows")
     pg.add_argument(
         "--also", type=int, nargs="+", metavar="ID",
-        help="rows you have proven agent-written yourself; their turns are never stored again",
+        help="rows you have proven agent-written yourself; removes their whole turns and never stores them again",
     )
 
     sub.add_parser("enqueue", help="hook command: read stdin JSON, append transcript_path to queue")

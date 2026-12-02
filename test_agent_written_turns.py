@@ -293,6 +293,28 @@ def test_purge_keeps_a_typed_turn_that_shares_its_time_with_a_machine_record(hom
     assert poe.agent_written_rows(conn) == {}
 
 
+def test_purge_finds_a_machine_turn_that_opens_with_a_secret(home):
+    """The stored message is redacted and the transcript is not."""
+    brief = "Use " + "sk-" + "ant-api03-" + "x" * 40 + " to read the vents, and do not revert the timer."
+    write_claude(home, "keyed", [({"origin": {"kind": "peer"}}, brief)])
+    conn = poe.db_connect()
+    poe._upsert_signals(conn, [row("keyed", "2026-10-01T10:00:00.000Z", poe.redact_secrets(brief))])
+    assert poe.redact_secrets(brief)[:60] != brief[:60], "the fixture must be redacted"
+    assert list(poe.agent_written_rows(conn).values()) == ["turn sent by a program"]
+
+
+def test_purge_that_removes_every_row_removes_the_stack(home, monkeypatch):
+    """assemble falls back to corpus.jsonl when the database is empty."""
+    monkeypatch.setattr(poe, "CORPUS_PATH", poe.POE_DIR / "corpus.jsonl")
+    poe.POE_DIR.mkdir(parents=True, exist_ok=True)
+    poe.CORPUS_PATH.write_text(json.dumps(row("only", "2026-05-01T10:00:00.000Z", BRIEF)) + "\n")
+    poe.STACK_PATH.write_text(BRIEF)
+    conn = poe.db_connect()
+    poe._upsert_signals(conn, [row("only", "2026-05-01T10:00:00.000Z", AGENT_PROMPTS["cross-session"])])
+    poe.cmd_purge_agent_rows(apply=True)
+    assert not poe.STACK_PATH.exists()
+
+
 def test_purge_reports_by_default_and_deletes_only_with_apply(home, capsys):
     conn = _seed_corpus(home)
     before = stored(conn)
@@ -325,17 +347,20 @@ def test_purged_rows_do_not_come_back_on_catchup(home):
     assert messages and set(messages) == {CORRECTION}
 
 
-def test_row_named_with_also_stays_out_when_its_transcript_is_read_again(home):
+def test_turn_named_with_also_stays_out_when_its_transcript_is_read_again(home):
     """A click on a suggested task starts a session with an agent's brief, and the
     transcript calls that turn human. Only the earlier session shows who wrote it."""
+    brief = BRIEF + " Use the north timer instead of the south one, because the south one drifts."
     path = write_claude(home, "clicked", [
-        ({"origin": {"kind": "human"}}, BRIEF),
+        ({"origin": {"kind": "human"}}, brief),
         ({"origin": {"kind": "human"}}, CORRECTION),
     ])
     conn = poe.db_connect()
     poe._ingest_file(conn, path)
-    brief_id, = conn.execute("SELECT id FROM voice_signals WHERE message = ?", (BRIEF,)).fetchone()
-    assert brief_id not in poe.agent_written_rows(conn)
+    brief_ids = [i for (i,) in conn.execute("SELECT id FROM voice_signals WHERE message = ?", (brief,))]
+    assert len(brief_ids) > 1, "the brief must fill several rows, and only one of them is named"
+    brief_id = brief_ids[0]
+    assert poe.agent_written_rows(conn) == {}
 
     poe.cmd_purge_agent_rows(also=[brief_id])
     assert conn.execute("SELECT COUNT(*) FROM agent_turns").fetchone()[0] == 0, "a dry run writes nothing"
