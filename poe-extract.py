@@ -16,7 +16,7 @@ Usage:
     poe-extract.py assemble                              DB -> stack.md
     poe-extract.py query TERMS [--limit N]               FTS5 search -> markdown
     poe-extract.py run                                   extract + publish + assemble
-    poe-extract.py purge-agent-rows [--apply]            list (or delete) stored rows an agent wrote
+    poe-extract.py purge-agent-rows [--apply] [--also ID …] list (or delete) stored rows an agent wrote
     poe-extract.py init                                  ensure DB schema exists
 """
 
@@ -231,6 +231,16 @@ CREATE TABLE IF NOT EXISTS ingest_watermark (
     source_client   TEXT NOT NULL DEFAULT 'claude',
     last_mtime_ns   INTEGER NOT NULL,
     last_ingested   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Turns an agent wrote although the transcript says a person sent them, such as
+-- a brief started by a click on a suggested task. Proof is in another session, so
+-- the extractor cannot see it. purge-agent-rows --also records them here, and
+-- _upsert_signals then refuses them when a transcript is read again.
+CREATE TABLE IF NOT EXISTS agent_turns (
+    session_id      TEXT NOT NULL,
+    timestamp       TEXT NOT NULL,
+    PRIMARY KEY (session_id, timestamp)
 );
 
 -- Single-row table tracking the last successful full-sweep timestamp,
@@ -995,7 +1005,10 @@ def _upsert_signals(conn: sqlite3.Connection, records: list[dict]) -> int:
                 INSERT OR IGNORE INTO voice_signals
                     (session_id, source_client, project, timestamp, signal_type, label,
                      phrase, message, prior_assistant, phrase_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM agent_turns WHERE session_id = ?1 AND timestamp = ?4
+                )
                 """,
                 (
                     r["session_id"],
@@ -1201,14 +1214,23 @@ def agent_written_rows(conn: sqlite3.Connection) -> dict[int, str]:
     return found
 
 
-def cmd_purge_agent_rows(apply: bool = False) -> None:
+def cmd_purge_agent_rows(apply: bool = False, also: list[int] | None = None) -> None:
     """Report voice_signals rows an agent wrote; with apply, delete them.
 
-    Deleting backs the database up beside itself first and rebuilds stack.md.
-    Catch-up does not bring the rows back, because the extractor skips the same
-    turns this looks for."""
+    `also` names rows proven agent-written some other way, such as a brief found
+    in an earlier session's tool call. Deleting backs the database up beside
+    itself first and rebuilds stack.md. Catch-up does not bring the rows back:
+    the extractor skips the turns agent_written_rows finds, and the turns of the
+    `also` rows are recorded in agent_turns."""
     conn = db_connect()
+    also = also or []
+    known = {row_id for (row_id,) in conn.execute("SELECT id FROM voice_signals")}
+    if unknown := sorted(set(also) - known):
+        conn.close()
+        sys.exit(f"No such rows: {', '.join(map(str, unknown))}. Nothing was changed.")
     found = agent_written_rows(conn)
+    for row_id in also:
+        found.setdefault(row_id, "named with --also")
     total: Counter = Counter()
     removed: Counter = Counter()
     for row_id, signal_type, label in conn.execute(
@@ -1230,6 +1252,9 @@ def cmd_purge_agent_rows(apply: bool = False) -> None:
         copy = sqlite3.connect(str(backup))
         conn.backup(copy)
         copy.close()
+        conn.executemany(
+            "INSERT OR IGNORE INTO agent_turns SELECT session_id, timestamp FROM voice_signals "
+            "WHERE id = ? AND timestamp != ''", [(i,) for i in also])
         conn.executemany("DELETE FROM voice_signals WHERE id = ?", [(i,) for i in found])
         conn.commit()
         print(f"Deleted {len(found)} rows. Backup: {backup}")
@@ -3265,6 +3290,10 @@ def main() -> None:
         help="list stored signals an agent wrote (dry run; --apply deletes them)",
     )
     pg.add_argument("--apply", action="store_true", help="back up the DB, then delete the rows")
+    pg.add_argument(
+        "--also", type=int, nargs="+", metavar="ID",
+        help="rows you have proven agent-written yourself; their turns are never stored again",
+    )
 
     sub.add_parser("enqueue", help="hook command: read stdin JSON, append transcript_path to queue")
     sub.add_parser("prompt-hook", help="UserPromptSubmit hook: emit Poe context for the prompt")
@@ -3322,7 +3351,7 @@ def main() -> None:
             list_covered=args.list_covered,
         )
     elif args.cmd == "purge-agent-rows":
-        cmd_purge_agent_rows(apply=args.apply)
+        cmd_purge_agent_rows(apply=args.apply, also=args.also)
     elif args.cmd == "enqueue":
         cmd_enqueue()
     elif args.cmd == "prompt-hook":

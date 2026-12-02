@@ -325,6 +325,31 @@ def test_purged_rows_do_not_come_back_on_catchup(home):
     assert messages and set(messages) == {CORRECTION}
 
 
+def test_row_named_with_also_stays_out_when_its_transcript_is_read_again(home):
+    """A click on a suggested task starts a session with an agent's brief, and the
+    transcript calls that turn human. Only the earlier session shows who wrote it."""
+    path = write_claude(home, "clicked", [
+        ({"origin": {"kind": "human"}}, BRIEF),
+        ({"origin": {"kind": "human"}}, CORRECTION),
+    ])
+    conn = poe.db_connect()
+    poe._ingest_file(conn, path)
+    brief_id, = conn.execute("SELECT id FROM voice_signals WHERE message = ?", (BRIEF,)).fetchone()
+    assert brief_id not in poe.agent_written_rows(conn)
+
+    poe.cmd_purge_agent_rows(also=[brief_id])
+    assert conn.execute("SELECT COUNT(*) FROM agent_turns").fetchone()[0] == 0, "a dry run writes nothing"
+    with pytest.raises(SystemExit):
+        poe.cmd_purge_agent_rows(apply=True, also=[brief_id, 999999])
+    assert conn.execute("SELECT COUNT(*) FROM voice_signals WHERE id = ?", (brief_id,)).fetchone()[0] == 1
+
+    poe.cmd_purge_agent_rows(apply=True, also=[brief_id])
+    conn.execute("DELETE FROM ingest_watermark")
+    conn.commit()
+    poe.cmd_catchup()
+    assert {m for (m,) in conn.execute("SELECT message FROM voice_signals")} == {CORRECTION}
+
+
 @pytest.mark.skipif(not shutil.which("zstd"), reason="needs the zstd command")
 def test_purge_reads_compressed_codex_rollouts(home):
     """Codex compresses old rollouts in place, which is where most of the proof is."""
