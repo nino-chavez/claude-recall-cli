@@ -86,7 +86,7 @@ The query text is not stored. An agent writes it in the middle of a conversation
 
 ## Memory notes stay local
 
-Claude Code writes memory notes to `~/.claude/projects/<project>/memory/`, and a session loads only its own project's index. `recall-cli.py find` searches the notes of every project with the rule above. It builds the index in memory for one call, reads the files without changing them, and sends nothing to the Worker. It skips `MEMORY.md` and `*_hub*` files, because an index names every topic and would match everything. Notes are unreviewed: each result shows its path and date so the reader can check it.
+Claude Code writes memory notes to `~/.claude/projects/<project>/memory/`, and a session loads only its own project's index. `recall-cli.py find` searches the notes of every project with the rule above. It builds the index in memory for one call, reads the files without changing them, and sends nothing to the Worker. It skips `MEMORY.md` and `*_hub.md` files, because an index names every topic and would match everything. Notes are unreviewed: each result shows its path and date so the reader can check it.
 
 ## Outcomes and links
 

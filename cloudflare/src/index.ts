@@ -433,9 +433,11 @@ async function recordSearch(
   }
 }
 
-function emptySearchNote(query: string, status: string): string {
+function emptySearchNote(query: string, status: string, project: string | undefined): string {
   const words = searchWords(query).length;
-  return `No ${status} record contains at least ${wordsRequired(words)} of the ${words} distinct query words. Try fewer, more specific words. Memory notes are not in this index; search them on this machine with: recall-cli.py find "<words>"`;
+  const scope = project === undefined ? "" : " in the requested project";
+  const retry = project === undefined ? "" : ", or search without the project filter";
+  return `No ${status} record${scope} contains at least ${wordsRequired(words)} of the ${words} distinct query words. Try fewer, more specific words${retry}. Memory notes are not in this index; search them on this machine with: recall-cli.py find "<words>"`;
 }
 
 async function listMemoryCandidates(
@@ -540,7 +542,7 @@ async function createServer(env: Env, ctx: ExecutionContext): Promise<McpServer>
       const memories = await searchMemories(env, query, status, project, limit);
       ctx.waitUntil(recordSearch(env.DB, status, memories.length));
       const result =
-        memories.length > 0 ? { memories } : { memories, note: emptySearchNote(query, status) };
+        memories.length > 0 ? { memories } : { memories, note: emptySearchNote(query, status, project) };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         structuredContent: result,

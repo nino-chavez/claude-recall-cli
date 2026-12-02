@@ -84,6 +84,8 @@ def test_skips_indexes_and_collapses_copies(root):
     found = recall.search_notes("greenhouse vents battery", root)
     assert names(found) == ["greenhouse-vents"]
     assert found["searched"] == 2
+    write_note(root, "-work-garden", "reference_hubcap_planter.md", "Hubcap planters need drainage.")
+    assert names(recall.search_notes("hubcap drainage", root)) == ["reference_hubcap_planter"]
 
 
 def test_handles_notes_without_frontmatter_and_queries_without_words(root):

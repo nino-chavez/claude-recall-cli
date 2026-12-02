@@ -399,7 +399,7 @@ def search_notes(query: str, root: Path, limit: int = 10) -> dict:
     notes: list[dict] = []
     seen: set[str] = set()
     for path in sorted(root.glob("*/memory/*.md")):
-        if path.name == "MEMORY.md" or "_hub" in path.name:
+        if path.name == "MEMORY.md" or path.stem.endswith("_hub"):
             continue  # indexes: they name every topic, so they match everything
         try:
             text = path.read_text(encoding="utf-8", errors="replace")

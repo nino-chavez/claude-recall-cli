@@ -160,11 +160,14 @@ describe("search counts", () => {
     expect(empty.memories).toEqual([]);
     expect(empty.note).toContain("at least 2 of the 3 distinct query words");
     await callSearch(DB, { query: "watering", status: "Candidate" });
+    const scoped = await callSearch(DB, { query: "watering", project: "apps/unknown" });
+    expect(scoped.note).toContain("in the requested project");
+    expect(scoped.note).toContain("search without the project filter");
 
     const rows = await DB.prepare("SELECT * FROM search_days ORDER BY status").all();
     const today = new Date().toISOString().slice(0, 10);
     expect(rows.results).toEqual([
-      { day: today, status: "Approved", searches: 2, empty_searches: 1 },
+      { day: today, status: "Approved", searches: 3, empty_searches: 2 },
       { day: today, status: "Candidate", searches: 1, empty_searches: 1 },
     ]);
   });
