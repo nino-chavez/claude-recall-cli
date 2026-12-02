@@ -12,12 +12,16 @@ import re
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DB_PATH = Path.home() / ".claude" / "recall.db"
+
+# Claude Code keeps one memory folder per project, and a session loads only its own.
+NOTES_ROOT = Path.home() / ".claude" / "projects"
 
 # Heuristic version — bump when scoring rules, patterns, or thresholds change.
 # Stored alongside quality reports so scores are comparable only within
@@ -353,13 +357,105 @@ def cmd_save(args):
     }, indent=2))
 
 
+def _note_fields(path: Path, text: str) -> tuple[str, str]:
+    """Return a note's name and one-line description from its frontmatter."""
+    head = text[4:].split("\n---", 1)[0] if text.startswith("---\n") else ""
+    fields = {}
+    for key, value in re.findall(r"^(name|description):[ \t]*(.+)$", head, re.MULTILINE):
+        value = value.strip()
+        try:
+            fields[key] = str(json.loads(value)) if value.startswith('"') else value.strip("'")
+        except json.JSONDecodeError:
+            fields[key] = value
+    return fields.get("name", path.stem), fields.get("description", "")
+
+
+def search_notes(query: str, root: Path, limit: int = 10) -> dict:
+    """Search every project's memory notes. Reads files, writes nothing.
+
+    Same rule as the cloud search in cloudflare/src/domain.ts: a note matches when
+    it contains at least 60% of the distinct query words, rounded up, and forms that
+    share a Porter stem count as one word. The index lives in memory for one call,
+    so note text never leaves this process except as the printed result.
+    """
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        """CREATE VIRTUAL TABLE notes USING fts5(title, body, tokenize='porter unicode61');
+           CREATE VIRTUAL TABLE words USING fts5(word, tokenize='porter unicode61');
+           CREATE VIRTUAL TABLE stems USING fts5vocab(words, 'instance');"""
+    )
+
+    raw = re.findall(r"[\w-]+", unicodedata.normalize("NFKC", query).lower())
+    db.executemany("INSERT INTO words(rowid, word) VALUES (?, ?)", enumerate(raw))
+    stems: dict[int, list[str]] = {}
+    for row, stem in db.execute("SELECT doc, term FROM stems ORDER BY doc, offset"):
+        stems.setdefault(row, []).append(stem)
+    by_stem: dict[tuple[str, ...], str] = {}
+    for row, key in stems.items():
+        by_stem.setdefault(tuple(key), f'"{raw[row]}"')
+    phrases = list(by_stem.values())
+    required = -(-len(phrases) * 3 // 5)
+
+    notes: list[dict] = []
+    seen: set[str] = set()
+    for path in sorted(root.glob("*/memory/*.md")):
+        if path.name == "MEMORY.md" or "_hub" in path.name:
+            continue  # indexes: they name every topic, so they match everything
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            modified = datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+        except OSError:
+            continue
+        if text in seen:
+            continue  # a renamed project keeps a second copy, or the file is a symlink
+        seen.add(text)
+        name, description = _note_fields(path, text)
+        notes.append({
+            "name": name,
+            "description": description,
+            "path": str(path),
+            "modified": modified,
+        })
+        db.execute(
+            "INSERT INTO notes(rowid, title, body) VALUES (?, ?, ?)",
+            (len(notes) - 1, f"{name} {description}", text),
+        )
+
+    results = []
+    if phrases:
+        rows = db.execute(
+            """WITH matched AS (
+                 SELECT notes.rowid AS row_id, COUNT(*) AS matched_words
+                 FROM json_each(?) AS word CROSS JOIN notes
+                 WHERE notes MATCH word.value
+                 GROUP BY notes.rowid
+                 HAVING COUNT(*) >= ?
+               )
+               SELECT notes.rowid, matched.matched_words
+               FROM notes JOIN matched ON matched.row_id = notes.rowid
+               WHERE notes MATCH ?
+               ORDER BY bm25(notes)
+               LIMIT ?""",
+            (json.dumps(phrases), required, " OR ".join(phrases), limit),
+        )
+        results = [{**notes[row], "matched_words": matched} for row, matched in rows]
+    db.close()
+    return {
+        "results": results,
+        "searched": len(notes),
+        "query_words": len(phrases),
+        "words_required": required,
+    }
+
+
 def cmd_find(args):
-    """Search entries by keyword using FTS5."""
+    """Search saved entries and every project's memory notes by keyword."""
+    notes = search_notes(args.query, NOTES_ROOT)
     db = get_db()
     # Quote each term for FTS5 safety (hyphens, special chars)
     terms = args.query.split()
     # Use OR between terms for broader recall, AND is too strict
-    query = " OR ".join(f'"{t}"' for t in terms)
+    query = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
 
     rows = db.execute(
         """SELECT r.id, r.intent, r.quality_class, r.tags, r.created_at,
@@ -375,7 +471,10 @@ def cmd_find(args):
     ).fetchall()
 
     if not rows:
-        print(json.dumps({"results": [], "query": query, "message": "No recipes found"}))
+        print(json.dumps(
+            {"notes": notes, "results": [], "query": query, "message": "No recipes found"},
+            indent=2,
+        ))
     else:
         results = []
         for r in rows:
@@ -390,7 +489,7 @@ def cmd_find(args):
                 "created": r["created_at"],
                 "match": r["match_snippet"],
             })
-        print(json.dumps({"results": results, "query": query}, indent=2))
+        print(json.dumps({"notes": notes, "results": results, "query": query}, indent=2))
 
     db.close()
 

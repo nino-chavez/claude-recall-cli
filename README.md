@@ -43,7 +43,7 @@ This installs `/recall` and `/recall-scan` as global Claude Code slash commands 
 | Command | Description |
 |---------|-------------|
 | `/recall save` | Extract an entry from the current session |
-| `/recall find <query>` | Search saved entries by keyword |
+| `/recall find <query>` | Search saved entries and every project's Claude Code memory notes by keyword |
 | `/recall list` | Show recent entries |
 | `/recall show <id>` | Show full entry details |
 | `/recall use <id>` | Get the prompt template ready to use |
@@ -222,6 +222,7 @@ You can adjust `--min-score` (0-100, default 30) and `--days` to tune sensitivit
 
 - Entries are stored in `~/.claude/recall.db` (SQLite with FTS5 full-text search)
 - `/recall save` analyzes the current session transcript and extracts intent, tools used, outcome, and a reusable prompt template with `{{variable}}` placeholders
+- `/recall find` also reads the Claude Code memory notes of every project under `~/.claude/projects`. It never changes them or sends them anywhere
 - `/recall-scan` scores past sessions by efficiency, output, focus, and intent clarity to find sessions worth saving
 - No dependencies beyond Python 3 stdlib + SQLite
 

@@ -19,8 +19,10 @@ import {
   MemoryOutcomeSchema,
   MemoryStatusSchema,
   deterministicDistillation,
-  ftsQuery,
+  ftsPhrase,
   parseModelDistillation,
+  searchWords,
+  wordsRequired,
   type CandidateEvent,
   type DistilledMemory,
 } from "./domain";
@@ -338,21 +340,37 @@ async function searchMemories(
   project: string | undefined,
   limit: number,
 ): Promise<Record<string, unknown>[]> {
-  const match = ftsQuery(query);
-  if (!match) return [];
+  const words = searchWords(query);
+  if (words.length === 0) return [];
   const aliases = project === undefined ? undefined : await projectAliases(env.DB, project);
   if (aliases?.length === 0) return [];
   const projectClause = aliases ? "AND m.project IN (SELECT value FROM json_each(?))" : "";
-  const params: unknown[] = [match, status];
+  const phrases = words.map(ftsPhrase);
+  const params: unknown[] = [
+    JSON.stringify(phrases),
+    wordsRequired(words.length),
+    phrases.join(" OR "),
+    status,
+  ];
   if (aliases) params.push(JSON.stringify(aliases));
   params.push(limit);
   // bm25() is negative and lower is better. Outcomes scale it by 0.5-1.5 using a
   // smoothed helped rate, so one report cannot dominate and relevance still leads.
   // Status and project filters apply before ranking and before the limit.
+  // FTS5 has no minimum-match operator, so `matched` runs one lookup per query word
+  // and counts the words each row contains. The OR query then scores those rows.
   const result = await env.DB.prepare(
-    `WITH hits AS (
-       SELECT m.*, bm25(memories_fts) AS rank
+    `WITH matched AS (
+       SELECT memories_fts.rowid AS row_id, COUNT(*) AS matched_words
+       FROM json_each(?) AS word CROSS JOIN memories_fts
+       WHERE memories_fts MATCH word.value
+       GROUP BY memories_fts.rowid
+       HAVING COUNT(*) >= ?
+     ),
+     hits AS (
+       SELECT m.*, matched.matched_words, bm25(memories_fts) AS rank
        FROM memories_fts
+       JOIN matched ON matched.row_id = memories_fts.rowid
        JOIN memories m ON m.rowid = memories_fts.rowid
        WHERE memories_fts MATCH ? AND m.status = ? ${projectClause}
      ),
@@ -374,15 +392,50 @@ async function searchMemories(
      LIMIT ?`,
   )
     .bind(...params)
-    .all<MemoryRow & { rank: number; score: number; helped: number; misled: number }>();
+    .all<MemoryRow & {
+      matched_words: number;
+      rank: number;
+      score: number;
+      helped: number;
+      misled: number;
+    }>();
   const links = await linksFor(env.DB, result.results.map((row) => row.id));
   return result.results.map((row) => ({
     ...publicMemory(row),
+    matched_words: row.matched_words,
+    query_words: words.length,
     rank: row.rank,
     score: row.score,
     outcomes: { helped: row.helped, misled: row.misled },
     links: links.get(row.id) ?? [],
   }));
+}
+
+// Counts only, never the query: see migration 0005. A failed write is logged and
+// dropped, so counting can never turn a working search into an error.
+async function recordSearch(
+  db: D1Database,
+  status: string,
+  found: number,
+): Promise<void> {
+  try {
+    await db.prepare(
+      `INSERT INTO search_days (day, status, searches, empty_searches)
+       VALUES (date('now'), ?1, 1, ?2)
+       ON CONFLICT(day, status) DO UPDATE SET
+         searches = searches + 1,
+         empty_searches = empty_searches + ?2`,
+    )
+      .bind(status, found === 0 ? 1 : 0)
+      .run();
+  } catch (error) {
+    console.error("search count not recorded", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+function emptySearchNote(query: string, status: string): string {
+  const words = searchWords(query).length;
+  return `No ${status} record contains at least ${wordsRequired(words)} of the ${words} distinct query words. Try fewer, more specific words. Memory notes are not in this index; search them on this machine with: recall-cli.py find "<words>"`;
 }
 
 async function listMemoryCandidates(
@@ -463,7 +516,7 @@ export async function setMemoryStatus(
       return { ok: true, value: { id, from_status: current.status, to_status: status, event_id: eventId } };
 }
 
-async function createServer(env: Env): Promise<McpServer> {
+async function createServer(env: Env, ctx: ExecutionContext): Promise<McpServer> {
   const server = new McpServer(
     { name: "recall-context-plane", version: "0.1.0" },
     { instructions: SERVER_INSTRUCTIONS },
@@ -473,7 +526,7 @@ async function createServer(env: Env): Promise<McpServer> {
     "search_memory",
     {
       description:
-        "Search reviewed memory. Defaults to Approved records; request another state only when examining history or the review queue.",
+        "Search reviewed memory. A record matches when it contains at least 60% of the distinct query words, so send a few specific words, not a sentence. matched_words of query_words shows how strong each hit is. Defaults to Approved records; request another state only when examining history or the review queue.",
       inputSchema: z.object({
         query: z.string().min(1).max(500),
         project: z.string().min(1).max(500).optional()
@@ -485,9 +538,12 @@ async function createServer(env: Env): Promise<McpServer> {
     },
     async ({ query, project, status, limit }) => {
       const memories = await searchMemories(env, query, status, project, limit);
+      ctx.waitUntil(recordSearch(env.DB, status, memories.length));
+      const result =
+        memories.length > 0 ? { memories } : { memories, note: emptySearchNote(query, status) };
       return {
-        content: [{ type: "text", text: JSON.stringify({ memories }) }],
-        structuredContent: { memories },
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        structuredContent: result,
       };
     },
   );
@@ -724,7 +780,7 @@ const worker: ExportedHandler<Env, CandidateEvent> = {
     if (url.pathname === "/mcp") {
       const authFailure = await requireAuth(request, env);
       if (authFailure) return authFailure;
-      const handler = createMcpHandler(() => createServer(env), {
+      const handler = createMcpHandler(() => createServer(env, ctx), {
         route: "/mcp",
         responseMode: "json",
         corsOptions: false,
