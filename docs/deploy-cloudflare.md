@@ -114,7 +114,18 @@ Normalization can change `title`, `body`, `kind`, and `confidence`. It cannot ch
 - Migration `0002_remove_raw_provenance.sql` removes the prototype's old `evidence_excerpt` field and writes a non-content audit event. On an existing deployment, record a recovery bookmark and obtain approval before applying that destructive redaction remotely.
 - Migration `0003_keep_voice_signals_local.sql` replaces older cloud voice-signal content with a local-only marker and writes a non-content audit event. Record a recovery bookmark and obtain approval before applying it remotely.
 - Migration `0004_outcomes_and_links.sql` is additive. It creates `memory_outcomes` and `memory_links` and backfills `supersedes` links from existing Superseded records. Apply it remotely before deploying the Worker version that reads those tables, because search fails without them. Record a recovery bookmark first.
+- Migration `0005_search_days.sql` is additive. It creates `search_days`, the daily search counts. Apply it remotely before deploying the Worker version that writes them. Search still answers without the table, but the counts are lost. Record a recovery bookmark first.
 - Rehearse Time Travel against a separate remote D1 database built from the same schema. Cloudflare restores a database in place and does not currently clone a production bookmark into another database, so the rehearsal proves the restore mechanism without touching live data.
+
+### Check whether searches find anything
+
+```bash
+npx wrangler d1 execute recall-context-plane --remote --json --command \
+  "SELECT day, status, searches, empty_searches FROM search_days WHERE day >= date('now', '-30 days') ORDER BY day DESC, status"
+```
+
+If most Approved searches are empty, either the matching rule or the reviewed
+records are failing. The queries themselves are only in the local transcripts.
 
 ### Time Travel rehearsal
 

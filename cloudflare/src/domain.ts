@@ -1,3 +1,4 @@
+import { stemmer } from "stemmer";
 import { z } from "zod";
 
 export const MEMORY_STATUSES = [
@@ -113,10 +114,28 @@ export function parseModelDistillation(
   }
 }
 
-export function ftsQuery(input: string): string {
-  const terms = input
-    .normalize("NFKC")
-    .match(/[\p{L}\p{N}_-]+/gu)
-    ?.slice(0, 12);
-  return terms?.map((term) => `"${term.replaceAll('"', '""')}"`).join(" AND ") ?? "";
+// Distinct search words in query order. Forms that share a Porter stem ("edit",
+// "edits") are one word, because the index already stores them as one term and
+// counting both would let a record qualify on half the evidence. The stem is only
+// the dedupe key; FTS5 still stems and matches the word itself. The tool schema
+// caps a query at 500 characters, which bounds the list.
+export function searchWords(input: string): string[] {
+  const byStem = new Map<string, string>();
+  for (const word of input.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+    const stem = word.split(/[_-]+/).filter(Boolean).map(stemmer).join(" ");
+    if (stem && !byStem.has(stem)) byStem.set(stem, word);
+  }
+  return [...byStem.values()];
+}
+
+// A record qualifies on 60% of the distinct query words, rounded up. That is one
+// of one, two of two, and never fewer than two for a longer query. Integer
+// arithmetic, so 60% of 5 is exactly 3.
+export function wordsRequired(distinctWords: number): number {
+  return Math.ceil((distinctWords * 3) / 5);
+}
+
+// One literal FTS5 string: operators and wildcards inside it are plain text.
+export function ftsPhrase(word: string): string {
+  return `"${word.replaceAll('"', '""')}"`;
 }

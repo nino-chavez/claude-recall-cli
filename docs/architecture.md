@@ -57,6 +57,37 @@ records a processed receipt.
 
 Ingestion can only create `Candidate`. AI normalization can shorten or clean a candidate, but it cannot set status. The MCP write tool requires a reason, and `Superseded` also requires the replacement memory ID.
 
+## Search matching
+
+A record matches when it contains at least 60% of the distinct query words, rounded up:
+
+| Distinct query words | Words a record must contain |
+|---|---|
+| 1 | 1 |
+| 2 or 3 | 2 |
+| 4 or 5 | 3 |
+| 6 | 4 |
+| 7 or 8 | 5 |
+| 10 | 6 |
+
+Words that share a Porter stem, such as `print` and `prints`, count as one word. FTS5 already stores them as one term. Counting both lets an off-topic record qualify on half the evidence. A hyphenated word counts as one word and matches as a phrase. Operators and wildcards in a query are plain text.
+
+Each result returns `matched_words` and `query_words`, so a weak hit is visible. An empty result returns a `note` with the number of words that were needed and the command that searches local memory notes.
+
+FTS5 has no minimum-match operator. The query looks up each word separately, counts the matched words per row, and then scores the qualifying rows with BM25. The Worker stems words only to remove duplicates; matching stays in FTS5.
+
+Two simpler rules were measured on 35 real agent queries against 85 Approved records (2026-12-02). Requiring every word found a record for 8 of them. Accepting any word returned something for all 35, and about half of the top hits were off topic. The 60% rule found 12, each with an on-topic top hit for a query of two or more words. The other 23 queries appear to have no Approved record on their topic, so this replay does not show a need for vector search.
+
+### Search counts
+
+`search_days` holds one row per UTC day and status filter: `searches` and `empty_searches`. A run of empty searches shows up there without reading transcripts. The `search_memory` tool writes it without holding up the answer. A failed write is logged and never fails the search. `search_memory` is still marked read-only for clients, because the counter changes no memory.
+
+The query text is not stored. An agent writes it in the middle of a conversation, so it can carry private names or a pasted value. Only reviewed recipes are stored in the cloud. The words stay in the local transcript, and the day narrows down which one to read.
+
+## Memory notes stay local
+
+Claude Code writes memory notes to `~/.claude/projects/<project>/memory/`, and a session loads only its own project's index. `recall-cli.py find` searches the notes of every project with the rule above. It builds the index in memory for one call, reads the files without changing them, and sends nothing to the Worker. It skips `MEMORY.md` and `*_hub.md` files, because an index names every topic and would match everything. Notes are unreviewed: each result shows its path and date so the reader can check it.
+
 ## Outcomes and links
 
 Neither of these changes a memory's state. Approval stays a human status change.

@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   CandidateEventSchema,
   deterministicDistillation,
-  ftsQuery,
+  ftsPhrase,
   parseModelDistillation,
+  searchWords,
+  wordsRequired,
 } from "../src/domain";
 
 const event = CandidateEventSchema.parse({
@@ -98,9 +100,20 @@ describe("context plane domain", () => {
     ).toEqual(fallback);
   });
 
-  it("builds a bounded literal FTS query", () => {
-    expect(ftsQuery("canonical adapter OR delete*")).toBe(
-      '"canonical" AND "adapter" AND "OR" AND "delete"',
-    );
+  it("splits a query into distinct literal words", () => {
+    expect(searchWords("canonical adapter OR delete*")).toEqual(["canonical", "adapter", "or", "delete"]);
+    expect(ftsPhrase('say "hi"')).toBe('"say ""hi"""');
+    expect(searchWords(" -- * _ ")).toEqual([]);
+  });
+
+  it("counts forms that share a stem once", () => {
+    expect(searchWords("Release released releases release")).toEqual(["release"]);
+    expect(searchWords("print prints folder folders")).toEqual(["print", "folder"]);
+    expect(searchWords("auto-merge auto-merged merge")).toEqual(["auto-merge", "merge"]);
+  });
+
+  it("requires 60% of the words, rounded up", () => {
+    const required = Array.from({ length: 12 }, (_, index) => wordsRequired(index + 1));
+    expect(required).toEqual([1, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 8]);
   });
 });

@@ -5,7 +5,7 @@ Save the current session as a reusable recall entry, or search past entries.
 ## Usage
 
 - `/recall save` — Extract a recall entry from the current session
-- `/recall find <query>` — Search saved entries by keyword
+- `/recall find <query>` — Search saved entries and every project's memory notes by keyword
 - `/recall list` — Show recent entries
 - `/recall show <id>` — Show full entry details
 - `/recall use <id>` — Get the prompt template ready to paste (with variable hints)
@@ -143,7 +143,15 @@ When the user runs `/recall find <query>`:
 python3 ~/.claude/commands/recall-cli.py find "<query>"
 ```
 
-Display the results in a readable format with intent, quality class, tags, and date.
+The output has two lists. `notes.results` are memory notes from every project on this
+machine, best match first. `matched_words` out of `notes.query_words` shows how strong
+each one is. `results` are saved entries, matched on any word, so their tail is often
+off topic.
+
+Display saved entries with intent, quality class, tags, and date. Display notes with
+name, description, date, and path. A note is an unreviewed record of what was true on
+its date: open it and check it against its source before relying on it. Notes stay on
+this machine; never copy their text to the cloud index.
 
 When the user runs `/recall list`:
 
