@@ -437,7 +437,7 @@ function emptySearchNote(query: string, status: string, project: string | undefi
   const words = searchWords(query).length;
   const scope = project === undefined ? "" : " in the requested project";
   const retry = project === undefined ? "" : ", or search without the project filter";
-  return `No ${status} record${scope} contains at least ${wordsRequired(words)} of the ${words} distinct query words. Try fewer, more specific words${retry}. Memory notes are not in this index; search them on this machine with: recall-cli.py find "<words>"`;
+  return `No ${status} record${scope} contains at least ${wordsRequired(words)} of the ${words} distinct query words. Try fewer, more specific words${retry}. Memory notes are not in this index; search them on this machine with: python3 ~/.claude/commands/recall-cli.py find "<words>"`;
 }
 
 async function listMemoryCandidates(
