@@ -541,6 +541,31 @@ def test_codex_question_card_is_not_a_response_shape(home):
     assert list(poe.iter_pairs(path)) == []
 
 
+def test_codex_reply_after_a_card_does_not_approve_the_answer_before_it(home):
+    """A card that follows a final answer is what the next message replies to."""
+    question = "Should I paint the gate next?"
+    path = new_rollout(
+        home, started(), said("how far along is the shed?\n"), agent(ANSWER),
+        agent(question, options=["Yes", "Not yet"]), started(), said("go\n"),
+    )
+    assert turns(path) == ["how far along is the shed?", "go"]
+    assert list(poe.iter_pairs(path)) == []
+
+
+def test_codex_card_answer_is_checked_against_its_own_card(home):
+    """Wording that an earlier card offered is his own when this card did not offer it."""
+    first, second = "Which wall should I paint first?", "What should the gate sign say?"
+    path = new_rollout(
+        home, started(), agent(first, options=["North wall", "South wall"]),
+        started("send_user_message_async_question"), said(card_reply((first, "South wall"))),
+        agent(second, options=["Closed", "Open"]),
+        started("send_user_message_async_question"), said(card_reply((second, "North wall"))),
+        agent("Which brush?", options=["Wide", "Narrow"]),
+        started("send_user_message_async_question"), said(card_reply(("A card this file lacks", "Wide"))),
+    )
+    assert [(text, prior) for _ts, text, prior in poe.iter_user_messages(path)] == [("North wall", second)]
+
+
 def test_codex_turn_that_a_program_opened_is_skipped(home):
     """The wording is ordinary, so only how the turn started can reject it."""
     brief = "Do not repaint the shed. Revert the primer instead, because it is wet."

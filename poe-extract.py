@@ -687,12 +687,14 @@ def _as_dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _codex_typed_parts(text: str, offered: set[str]):
+def _codex_typed_parts(text: str, offered: dict[str, set[str]]):
     """Yield `(question, text)` for what a person wrote in a Codex user message.
 
     `question` is the card a part answers, or None for an ordinary message.
-    `offered` holds the answers the cards suggested. Choosing one sends back the
-    agent's wording, so only an answer he wrote himself counts.
+    `offered` maps each card's question to the answers it suggested. Choosing
+    one sends back the agent's wording, so only an answer he wrote himself
+    counts. A reply names its card by the question; it carries no item id that
+    matches the card. For a question no card here asked, every suggestion counts.
     """
     text = CODEX_BROWSER_STATE.sub("", text).strip()
     heading = CODEX_REQUEST_HEADING.search(text)
@@ -711,8 +713,12 @@ def _codex_typed_parts(text: str, offered: set[str]):
     for entry in answers:
         entry = _as_dict(entry)
         answer = str(entry.get("answer") or "").strip()
-        if answer and answer not in offered:
-            yield str(entry.get("question") or ""), answer
+        question = str(entry.get("question") or "")
+        options = offered.get(question)
+        if options is None:
+            options = set().union(*offered.values())
+        if answer and answer not in options:
+            yield question, answer
 
 
 def _codex_program_opened(trigger: str, client_id: str) -> bool:
@@ -739,7 +745,7 @@ def _iter_codex_messages(session_file: Path):
     Nothing marks a message that Codex's composer suggested and he accepted with
     Tab, so those count as typed.
     """
-    offered: set[str] = set()
+    offered: dict[str, set[str]] = {}
     opened_by = ""  # how the turn started, until its first user message
     for line in _read_lines(session_file):
         if '"event_msg"' not in line or not any(kind in line for kind in CODEX_RECORDS):
@@ -773,7 +779,10 @@ def _iter_codex_messages(session_file: Path):
             phase = item.get("phase")
             for card in item.get("questions") or []:
                 phase = "question"
-                offered.update(str(option).strip() for option in _as_dict(card).get("options") or [])
+                card = _as_dict(card)
+                offered.setdefault(str(card.get("title") or ""), set()).update(
+                    str(option).strip() for option in card.get("options") or []
+                )
             yield timestamp, "assistant", phase, text
         elif kind == "user_message":
             trigger, opened_by = opened_by, ""
@@ -1035,7 +1044,7 @@ def iter_pairs(session_file: Path):
     source = transcript_source(session_file)
     for timestamp, role, phase, text in iter_transcript_messages(session_file):
         if role == "assistant":
-            if phase == "answered":
+            if phase in ("question", "answered"):
                 # The next reply answers a question card, not the last final answer.
                 pending_assistant = None
             # Commentary is useful as correction context, but it is not a
