@@ -134,6 +134,27 @@ def test_a_session_archived_after_indexing_is_not_counted_under_both_folders(ind
     assert indexed(index) == [("session-1", "where do the tomatoes go")]
 
 
+def test_a_stub_left_in_sessions_does_not_replace_the_archived_text(index, tmp_path):
+    """Codex has left a file holding only the meta line in sessions/ after archiving a thread (seen 2026-11-19)."""
+    plain = write_rollout(tmp_path / "sessions", 1, "where do the tomatoes go")
+    build(index)
+    archive = tmp_path / "archived_sessions"
+    archive.mkdir()
+    pack(plain).rename(archive / (plain.name + ".zst"))
+    os.utime(write_rollout(tmp_path / "sessions", 1), ns=(STAMP + 10**9, STAMP + 10**9))
+    for _ in range(2):  # and the next week's build leaves it alone
+        assert build(index) == 0
+        assert indexed(index) == [("session-1", "where do the tomatoes go")]
+
+
+def test_the_same_session_in_both_folders_counts_once(index, tmp_path):
+    write_rollout(tmp_path / "sessions", 1, "where do the tomatoes go", "and one more since")
+    pack(write_rollout(tmp_path / "archived_sessions", 1, "where do the tomatoes go"))
+    for _ in range(2):
+        assert build(index) == 0
+        assert [text for _, text in indexed(index)] == ["and one more since", "where do the tomatoes go"]
+
+
 def test_rows_of_a_session_that_is_gone_for_good_are_kept(index, tmp_path):
     plain = write_rollout(tmp_path / "sessions", 1, "the only copy is in the index")
     build(index)

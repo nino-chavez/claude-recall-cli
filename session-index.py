@@ -138,17 +138,18 @@ def transcript_lines(path):
             raise Unreadable(errors.read(200).decode(errors="replace").strip() or f"zstd stopped with status {status}")
 
 def live_files():
-    """Every live transcript once, as (tree, path). The plain file wins when both forms exist, as it does in Codex."""
+    """Every live transcript as (tree, path). The plain file wins when both forms exist, as it does in Codex.
+
+    Only within a folder. The same name in sessions/ and archived_sessions/ is
+    one session too, but either file can be the short one: see keep_fuller().
+    """
     found = {}
     for tree, root in TREES.items():
         for path in sorted(glob.glob(os.path.expanduser(root) + "/**/*.jsonl*", recursive=True)):
             plain = plain_name(path)
             if not plain.endswith(".jsonl"): continue
-            # A rollout's name holds its start time and session id, so the same name in two folders is one session.
-            name = os.path.basename(plain)
-            key = name if name.startswith("rollout-") else plain
-            if key not in found or (path == plain and found[key][1].endswith(".zst")):
-                found[key] = (tree, path)
+            if plain not in found or path == plain:
+                found[plain] = (tree, path)
     return list(found.values())
 
 def connect():
@@ -233,23 +234,27 @@ def index_file(conn, path, tree, archived=0, fh=None, label=None):
                      " VALUES(?,?,?,?,?,?,?,?)", (sid, proj, tree, ts, role, text, key, archived))
     conn.execute("INSERT OR REPLACE INTO files(path,mtime_ns,turns,indexed_at)"
                  " VALUES(?,?,?,datetime('now'))", (key, mt, len(turns)))
-    if fh is None and not row: drop_moved(conn, key, len(turns))
+    if fh is None: keep_fuller(conn, key, len(turns))
     return len(turns)
 
-def drop_moved(conn, key, turns):
-    """Forget the rows a rollout left under its old folder when Codex archived it, now that it is indexed here.
+def keep_fuller(conn, key, turns):
+    """Count a rollout once when it has been in both Codex folders, keeping the copy with more turns.
 
-    Only when the old file is gone in both forms and held no more turns than
-    this one: for a session that is gone for good, the index is the only copy.
+    Codex moves a rollout to archived_sessions/ when it archives a thread, and
+    has left a stub holding only the meta line under the old name (2026-11-19).
+    A rollout's name holds its start time and session id, so the same name is
+    the same session. The losing copy keeps its `files` row, so it is not read
+    again while it is unchanged. A lone copy is never touched: for a session
+    that is gone from disk, the index is the only one left.
     """
     name = os.path.basename(key)
     if not name.startswith("rollout-"): return
-    old = conn.execute("SELECT path FROM files WHERE path LIKE ? AND path != ? AND path NOT LIKE 'archive:%'"
-                       " AND turns <= ?", ("%/" + name, key, turns)).fetchall()
-    for (path,) in old:
-        if on_disk(path): continue
+    others = conn.execute("SELECT path, turns FROM files WHERE path LIKE ? AND path != ? AND turns > 0"
+                          " AND path NOT LIKE 'archive:%'", ("%/" + name, key)).fetchall()
+    shorter = [key] if any(n > turns for _, n in others) else [path for path, _ in others]
+    for path in shorter:
         conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
-        conn.execute("DELETE FROM files WHERE path=?", (path,))
+        conn.execute("UPDATE files SET turns=0 WHERE path=?", (path,))
 
 def index_history(conn):
     """~/.claude/history.jsonl is the only record that predates surviving
