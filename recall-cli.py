@@ -1908,17 +1908,26 @@ def _find_session_file(
     project_path: str = None,
     source_client: str = "claude",
 ) -> Path | None:
-    """Locate a session JSONL file."""
+    """Locate a session's transcript.
+
+    Codex packs a transcript into .jsonl.zst a week after its last write, so a
+    Codex path can end in either. The plain file wins when both exist, as it
+    does in Codex. A caller that opens a packed one has to decompress it.
+    """
     if source_client == "codex":
         roots = (
             Path.home() / ".codex" / "sessions",
             Path.home() / ".codex" / "archived_sessions",
         )
-        candidates: list[Path] = []
+        found: dict[str, Path] = {}
         for root in roots:
-            if root.exists():
-                candidates.extend(root.rglob(f"*{session_id}*.jsonl"))
-        return max(candidates, key=lambda item: item.stat().st_mtime_ns) if candidates else None
+            if not root.exists():
+                continue
+            for path in root.rglob(f"*{session_id}*.jsonl*"):
+                name = path.name.removesuffix(".zst")
+                if name.endswith(".jsonl") and (name not in found or path.name == name):
+                    found[name] = path
+        return max(found.values(), key=lambda item: item.stat().st_mtime_ns) if found else None
 
     projects_dir = Path.home() / ".claude" / "projects"
     if not projects_dir.exists():
