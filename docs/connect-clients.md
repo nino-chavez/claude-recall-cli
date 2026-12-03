@@ -59,6 +59,8 @@ with-secret 'Cloudflare recall-context-plane' \
   --as RECALL_CONTEXT_TOKEN -- codex
 ```
 
+A running Codex app keeps the token it started with, so after a rotation it gets 401 until you restart it. Codex 0.152.0 and newer can run a command for the header instead: replace `bearer_token_env_var` with `http_headers_helper = "<command>"`. The command prints a JSON object of headers. Codex runs it when it connects, and once more after a 401, so it must return the rotated token soon after a change. Remove `bearer_token_env_var`, because it wins over the helper. Older versions ignore the option without an error.
+
 The adapter uses Codex's native Streamable HTTP transport and `bearer_token_env_var`. Its `writes` approval mode prompts for `set_memory_status` because that tool changes reviewed state.
 
 ## Claude Code MCP

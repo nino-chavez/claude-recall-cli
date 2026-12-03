@@ -64,6 +64,14 @@ class ResolveTokenTests(unittest.TestCase):
 
 
 class ReadOnePasswordTests(unittest.TestCase):
+    def test_read_turns_off_the_op_cache(self):
+        done = subprocess.CompletedProcess([], 0, stdout="made-up\n", stderr="")
+        with patch.dict(os.environ, {"OP_CACHE": "true"}), \
+             patch.object(helper, "find_with_secret", return_value="/bin/with-secret"), \
+             patch.object(helper.subprocess, "run", return_value=done) as run:
+            self.assertEqual(helper.read_1password(), "made-up")
+        self.assertEqual(run.call_args.kwargs["env"]["OP_CACHE"], "false")
+
     def test_timeout_returns_none(self):
         with patch.object(helper, "find_with_secret", return_value="/bin/with-secret"), \
              patch.object(helper.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
