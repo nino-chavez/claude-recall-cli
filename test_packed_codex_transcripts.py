@@ -134,6 +134,56 @@ def test_a_session_archived_after_indexing_is_not_counted_under_both_folders(ind
     assert indexed(index) == [("session-1", "where do the tomatoes go")]
 
 
+def test_a_stub_left_in_sessions_does_not_replace_the_archived_text(index, tmp_path):
+    """Codex has left a file holding only the meta line in sessions/ after archiving a thread (seen 2026-11-19)."""
+    plain = write_rollout(tmp_path / "sessions", 1, "where do the tomatoes go")
+    build(index)
+    archive = tmp_path / "archived_sessions"
+    archive.mkdir()
+    pack(plain).rename(archive / (plain.name + ".zst"))
+    os.utime(write_rollout(tmp_path / "sessions", 1), ns=(STAMP + 10**9, STAMP + 10**9))
+    for _ in range(2):  # and the next week's build leaves it alone
+        assert build(index) == 0
+        assert indexed(index) == [("session-1", "where do the tomatoes go")]
+
+
+def test_a_stub_that_replaces_the_copy_in_use_brings_back_the_other_one(index, tmp_path):
+    said = "where do the tomatoes go"
+    write_rollout(tmp_path / "archived_sessions", 1, said)
+    write_rollout(tmp_path / "sessions", 1, said)
+    build(index)
+    for number, folder in enumerate(("sessions", "archived_sessions"), 1):
+        os.utime(write_rollout(tmp_path / folder, 1), ns=(STAMP + number * 10**9,) * 2)
+        other = "archived_sessions" if folder == "sessions" else "sessions"
+        write_rollout(tmp_path / other, 1, said)  # the modification time it had before
+        for _ in range(2):
+            build(index)
+            assert indexed(index) == [("session-1", said)], folder
+
+
+def test_a_session_archived_and_brought_back_is_read_again(index, tmp_path):
+    said = "where do the tomatoes go"
+    live = write_rollout(tmp_path / "sessions", 1, said)
+    archived = tmp_path / "archived_sessions" / live.name
+    archived.parent.mkdir()
+    build(index)
+    live.rename(archived)
+    build(index)
+    archived.rename(live)  # same modification time as the first build saw
+    os.utime(write_rollout(tmp_path / "archived_sessions", 1), ns=(STAMP + 10**9, STAMP + 10**9))
+    for _ in range(2):
+        build(index)
+        assert indexed(index) == [("session-1", said)]
+
+
+def test_the_same_session_in_both_folders_counts_once(index, tmp_path):
+    write_rollout(tmp_path / "sessions", 1, "where do the tomatoes go", "and one more since")
+    pack(write_rollout(tmp_path / "archived_sessions", 1, "where do the tomatoes go"))
+    for _ in range(2):
+        assert build(index) == 0
+        assert [text for _, text in indexed(index)] == ["and one more since", "where do the tomatoes go"]
+
+
 def test_rows_of_a_session_that_is_gone_for_good_are_kept(index, tmp_path):
     plain = write_rollout(tmp_path / "sessions", 1, "the only copy is in the index")
     build(index)

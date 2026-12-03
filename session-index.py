@@ -138,17 +138,18 @@ def transcript_lines(path):
             raise Unreadable(errors.read(200).decode(errors="replace").strip() or f"zstd stopped with status {status}")
 
 def live_files():
-    """Every live transcript once, as (tree, path). The plain file wins when both forms exist, as it does in Codex."""
+    """Every live transcript as (tree, path). The plain file wins when both forms exist, as it does in Codex.
+
+    Only within a folder. The same name in sessions/ and archived_sessions/ is
+    one session too, but either file can be the short one: see count_once().
+    """
     found = {}
     for tree, root in TREES.items():
         for path in sorted(glob.glob(os.path.expanduser(root) + "/**/*.jsonl*", recursive=True)):
             plain = plain_name(path)
             if not plain.endswith(".jsonl"): continue
-            # A rollout's name holds its start time and session id, so the same name in two folders is one session.
-            name = os.path.basename(plain)
-            key = name if name.startswith("rollout-") else plain
-            if key not in found or (path == plain and found[key][1].endswith(".zst")):
-                found[key] = (tree, path)
+            if plain not in found or path == plain:
+                found[plain] = (tree, path)
     return list(found.values())
 
 def connect():
@@ -233,23 +234,30 @@ def index_file(conn, path, tree, archived=0, fh=None, label=None):
                      " VALUES(?,?,?,?,?,?,?,?)", (sid, proj, tree, ts, role, text, key, archived))
     conn.execute("INSERT OR REPLACE INTO files(path,mtime_ns,turns,indexed_at)"
                  " VALUES(?,?,?,datetime('now'))", (key, mt, len(turns)))
-    if fh is None and not row: drop_moved(conn, key, len(turns))
     return len(turns)
 
-def drop_moved(conn, key, turns):
-    """Forget the rows a rollout left under its old folder when Codex archived it, now that it is indexed here.
+def count_once(conn, live):
+    """Keep one copy, the one with the most turns, of each live rollout indexed under two folders.
 
-    Only when the old file is gone in both forms and held no more turns than
-    this one: for a session that is gone for good, the index is the only copy.
+    Codex moves a rollout to archived_sessions/ when it archives a thread, and
+    has left a stub holding only the meta line under the old name (2026-11-19).
+    A rollout's name holds its start time and session id, so the same name is
+    the same session. This runs after every file was read, so it compares what
+    each copy holds now. The losing copy's `files` row goes too: the next build
+    reads that file again and can choose it if the other one has changed.
+
+    A session with no file left on disk is not touched. The index is its only copy.
     """
-    name = os.path.basename(key)
-    if not name.startswith("rollout-"): return
-    old = conn.execute("SELECT path FROM files WHERE path LIKE ? AND path != ? AND path NOT LIKE 'archive:%'"
-                       " AND turns <= ?", ("%/" + name, key, turns)).fetchall()
-    for (path,) in old:
-        if on_disk(path): continue
-        conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
-        conn.execute("DELETE FROM files WHERE path=?", (path,))
+    here = {plain_name(path) for _, path in live}
+    names = {os.path.basename(path) for path in here if os.path.basename(path).startswith("rollout-")}
+    copies = collections.defaultdict(list)
+    for path, turns in conn.execute("SELECT path, turns FROM files WHERE path NOT LIKE 'archive:%'"):
+        if os.path.basename(path) in names:
+            copies[os.path.basename(path)].append((turns, path in here, path))
+    for found in copies.values():
+        for turns, _, path in sorted(found)[:-1]:
+            if turns: conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
+            conn.execute("DELETE FROM files WHERE path=?", (path,))
 
 def index_history(conn):
     """~/.claude/history.jsonl is the only record that predates surviving
@@ -326,6 +334,8 @@ def cmd_build(a):
                     unread[str(err)] += 1; continue
                 if n: files += 1; total += n
             conn.commit()
+        count_once(conn, live)
+        conn.commit()
     h = index_history(conn)
     if h: print(f"  indexed {h:,} prompts from history.jsonl (pre-transcript era)")
     total += h
