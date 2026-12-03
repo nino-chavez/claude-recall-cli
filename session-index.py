@@ -16,13 +16,19 @@ It reads live transcripts AND .tar.zst archives, so a month whose bytes have
 rotated out of R2 still answers queries; rows carry `archived` so a hit can say
 "this session's full transcript is gone, here is what was said."
 
+Codex packs a transcript into .jsonl.zst a week after its last write, so nearly
+all of its history is packed (2,999 files of 3,051 on 2026-12-02). Both forms
+are read, live and inside the archives. A session is tracked under its plain
+name whichever form it is in, so packing one does not index it twice. A packed
+file nothing here can read is counted, and the build then exits 1.
+
     session-index.py build              # incremental, from live trees
     session-index.py build --from-archives
     session-index.py query "worktree guard"  [--project X] [--since 2026-05] [-n 20]
     session-index.py stats
 """
 from __future__ import annotations
-import argparse, glob, json, os, sqlite3, sys, subprocess, tarfile, tempfile
+import argparse, collections, contextlib, glob, json, os, shutil, sqlite3, sys, subprocess, tarfile, tempfile
 
 DB    = os.path.expanduser("~/.claude/session-index.db")
 TREES = {"claude": "~/.claude/projects",
@@ -74,13 +80,86 @@ def is_boilerplate(t: str) -> bool:
     h = t.lstrip()[:120]
     return any(h.startswith(p) for p in BOILERPLATE_PREFIXES)
 
+class Unreadable(Exception):
+    """A packed transcript that could not be read, or not to its end."""
+
+def zstd_reader():
+    """What can read a .zst file here: Python's own module (3.14 and newer), the zstd command's path, or None."""
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        # launchd starts a job with a PATH that has no Homebrew in it.
+        return shutil.which("zstd") or shutil.which("zstd", path="/opt/homebrew/bin:/usr/local/bin")
+
+def plain_name(path):
+    """The name a transcript has before Codex packs it, which is what the index tracks it under."""
+    return path[:-4] if path.endswith(".jsonl.zst") else path
+
+def on_disk(path):
+    """The form of a transcript that is there now, plain first as in Codex, else None.
+
+    Codex packs a transcript in place and unpacks it when the session is resumed,
+    so a path listed a minute ago can have the other name now.
+    """
+    plain = plain_name(path)
+    return next((p for p in (plain, plain + ".zst") if os.path.isfile(p)), None)
+
+def transcript_lines(path):
+    """The lines of a transcript, plain or packed. Raises Unreadable when a packed one does not read to its end."""
+    if not path.endswith(".zst"):
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            yield from fh
+        return
+    reader = zstd_reader()
+    if reader is None:
+        raise Unreadable("no zstd: use Python 3.14 or newer, or `brew install zstd`")
+    if not isinstance(reader, str):
+        try:
+            with reader.open(path, "rt", encoding="utf-8", errors="ignore") as fh:
+                yield from fh
+        except (reader.ZstdError, EOFError) as err:
+            raise Unreadable(str(err))
+        return
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen([reader, "-q", "-dc", "--", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=errors, encoding="utf-8", errors="ignore")
+        finished = False
+        try:
+            yield from proc.stdout
+            finished = True
+        finally:  # a caller that stops early must not leave the command running
+            proc.stdout.close()
+            if not finished:
+                proc.kill()
+            status = proc.wait()
+        if status:
+            errors.seek(0)
+            raise Unreadable(errors.read(200).decode(errors="replace").strip() or f"zstd stopped with status {status}")
+
+def live_files():
+    """Every live transcript once, as (tree, path). The plain file wins when both forms exist, as it does in Codex."""
+    found = {}
+    for tree, root in TREES.items():
+        for path in sorted(glob.glob(os.path.expanduser(root) + "/**/*.jsonl*", recursive=True)):
+            plain = plain_name(path)
+            if not plain.endswith(".jsonl"): continue
+            # A rollout's name holds its start time and session id, so the same name in two folders is one session.
+            name = os.path.basename(plain)
+            key = name if name.startswith("rollout-") else plain
+            if key not in found or (path == plain and found[key][1].endswith(".zst")):
+                found[key] = (tree, path)
+    return list(found.values())
+
 def connect():
     c = sqlite3.connect(DB)
     c.executescript(SCHEMA)
     return c
 
-def extract(path, fh=None):
+def extract(lines):
     """Yield (session_id, project, ts, role, text) for conversation turns only.
+
+    `lines` is transcript_lines() or an open archive member, closed at the end.
 
     Codex rollouts carry identity ONCE, in a leading `session_meta` record, and
     never repeat it on individual messages. An earlier version used the message
@@ -89,9 +168,8 @@ def extract(path, fh=None):
     defeating the point of this index, which is to hand you a session you can
     restore. Track session_meta as we stream and carry it forward.
     """
-    opener = fh if fh is not None else open(path, errors="ignore")
     cx_sid = cx_cwd = ""
-    with opener as f:
+    with contextlib.closing(lines) as f:
         for line in f:
             if isinstance(line, bytes):
                 line = line.decode("utf-8", "ignore")
@@ -138,20 +216,40 @@ def extract(path, fh=None):
                             yield cx_sid, cx_cwd, ts, p["role"], txt
 
 def index_file(conn, path, tree, archived=0, fh=None, label=None):
-    key = label or path
+    key = label or plain_name(path)
+    if fh is None:
+        path = on_disk(path)
+        if path is None: return 0
     try: mt = os.stat(path).st_mtime_ns if fh is None else 0
     except OSError: return 0
+    # Codex keeps the modification time when it packs a file, so a file indexed while it was plain is not read again.
     row = conn.execute("SELECT mtime_ns FROM files WHERE path=?", (key,)).fetchone()
     if row and row[0] == mt and mt != 0: return 0
-    conn.execute("DELETE FROM turns WHERE source_file=?", (key,))
-    n = 0
-    for sid, proj, ts, role, text in extract(path, fh):
+    # Read to the end before touching the index: an unreadable file keeps the rows it already has.
+    turns = list(extract(fh if fh is not None else transcript_lines(path)))
+    if row: conn.execute("DELETE FROM turns WHERE source_file=?", (key,))
+    for sid, proj, ts, role, text in turns:
         conn.execute("INSERT INTO turns(session_id,project,tree,ts,role,text,source_file,archived)"
                      " VALUES(?,?,?,?,?,?,?,?)", (sid, proj, tree, ts, role, text, key, archived))
-        n += 1
     conn.execute("INSERT OR REPLACE INTO files(path,mtime_ns,turns,indexed_at)"
-                 " VALUES(?,?,?,datetime('now'))", (key, mt, n))
-    return n
+                 " VALUES(?,?,?,datetime('now'))", (key, mt, len(turns)))
+    if fh is None and not row: drop_moved(conn, key, len(turns))
+    return len(turns)
+
+def drop_moved(conn, key, turns):
+    """Forget the rows a rollout left under its old folder when Codex archived it, now that it is indexed here.
+
+    Only when the old file is gone in both forms and held no more turns than
+    this one: for a session that is gone for good, the index is the only copy.
+    """
+    name = os.path.basename(key)
+    if not name.startswith("rollout-"): return
+    old = conn.execute("SELECT path FROM files WHERE path LIKE ? AND path != ? AND path NOT LIKE 'archive:%'"
+                       " AND turns <= ?", ("%/" + name, key, turns)).fetchall()
+    for (path,) in old:
+        if on_disk(path): continue
+        conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
+        conn.execute("DELETE FROM files WHERE path=?", (path,))
 
 def index_history(conn):
     """~/.claude/history.jsonl is the only record that predates surviving
@@ -191,6 +289,7 @@ def index_history(conn):
 
 def cmd_build(a):
     conn = connect(); total = files = 0
+    unread = collections.Counter()
     if a.from_archives:
         for tar in sorted(glob.glob(ARCHIVE_DIR + "/**/*.tar.zst", recursive=True)):
             with tempfile.TemporaryDirectory() as td:
@@ -198,20 +297,33 @@ def cmd_build(a):
                 with open(tp, "wb") as w:
                     subprocess.run(["zstd", "-d", "-c", tar], stdout=w, check=True)
                 with tarfile.open(tp) as tf:
-                    for m in tf.getmembers():
-                        if not m.name.endswith(".jsonl"): continue
+                    members = {m.name: m for m in tf.getmembers()}
+                    for m in members.values():
+                        plain = plain_name(m.name)
+                        if not plain.endswith(".jsonl"): continue
+                        if m.name != plain and plain in members: continue  # the plain form is in here too
                         ex = tf.extractfile(m)
                         if ex is None: continue
+                        if m.name != plain:
+                            packed = os.path.join(td, "member.jsonl.zst")
+                            with ex, open(packed, "wb") as w: shutil.copyfileobj(ex, w)
+                            ex = transcript_lines(packed)
                         tree = "claude" if "/.claude/" in m.name else "codex"
-                        n = index_file(conn, m.name, tree, archived=1, fh=ex,
-                                       label=f"archive:{os.path.basename(tar)}:{m.name}")
+                        try:
+                            n = index_file(conn, m.name, tree, archived=1, fh=ex,
+                                           label=f"archive:{os.path.basename(tar)}:{plain}")
+                        except Unreadable as err:
+                            unread[str(err)] += 1; continue
                         total += n; files += 1 if n else 0
             conn.commit()
             print(f"  {os.path.basename(tar)}: indexed")
     else:
-        for tree, root in TREES.items():
-            for p in glob.glob(os.path.expanduser(root) + "/**/*.jsonl", recursive=True):
-                n = index_file(conn, p, tree)
+        live = live_files()
+        for tree in TREES:
+            for p in (path for t, path in live if t == tree):
+                try: n = index_file(conn, p, tree)
+                except Unreadable as err:
+                    unread[str(err)] += 1; continue
                 if n: files += 1; total += n
             conn.commit()
     h = index_history(conn)
@@ -221,7 +333,9 @@ def cmd_build(a):
     conn.commit()
     print(f"  indexed {total:,} turns from {files:,} changed file(s)")
     print(f"  db: {DB} ({os.path.getsize(DB)/1e6:.1f} MB)")
-    return 0
+    for why, n in unread.most_common():
+        print(f"  NOT INDEXED: {n:,} packed Codex transcript(s) ({why}); the next build tries them again")
+    return 1 if unread else 0
 
 def cmd_query(a):
     conn = connect()

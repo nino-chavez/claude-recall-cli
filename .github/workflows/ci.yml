@@ -44,6 +44,7 @@ jobs:
           test_cross_client_transcripts.py
           test_mcp_auth_headers.py
           test_note_search.py
+          test_packed_codex_transcripts.py
           test_prompt_hook_recency.py
           test_session_archive.py
 
