@@ -102,6 +102,8 @@ def read_1password():
         result = subprocess.run(
             [with_secret, ITEM], capture_output=True, text=True,
             timeout=OP_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL,
+            # `op` keeps items in memory, so after a rotation it can return the old token.
+            env={**os.environ, "OP_CACHE": "false"},
         )
     except subprocess.TimeoutExpired:
         log(f"1Password did not answer within {OP_TIMEOUT_SECONDS:g}s")
