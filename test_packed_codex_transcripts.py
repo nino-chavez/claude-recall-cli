@@ -147,6 +147,35 @@ def test_a_stub_left_in_sessions_does_not_replace_the_archived_text(index, tmp_p
         assert indexed(index) == [("session-1", "where do the tomatoes go")]
 
 
+def test_a_stub_that_replaces_the_copy_in_use_brings_back_the_other_one(index, tmp_path):
+    said = "where do the tomatoes go"
+    write_rollout(tmp_path / "archived_sessions", 1, said)
+    write_rollout(tmp_path / "sessions", 1, said)
+    build(index)
+    for number, folder in enumerate(("sessions", "archived_sessions"), 1):
+        os.utime(write_rollout(tmp_path / folder, 1), ns=(STAMP + number * 10**9,) * 2)
+        other = "archived_sessions" if folder == "sessions" else "sessions"
+        write_rollout(tmp_path / other, 1, said)  # the modification time it had before
+        for _ in range(2):
+            build(index)
+            assert indexed(index) == [("session-1", said)], folder
+
+
+def test_a_session_archived_and_brought_back_is_read_again(index, tmp_path):
+    said = "where do the tomatoes go"
+    live = write_rollout(tmp_path / "sessions", 1, said)
+    archived = tmp_path / "archived_sessions" / live.name
+    archived.parent.mkdir()
+    build(index)
+    live.rename(archived)
+    build(index)
+    archived.rename(live)  # same modification time as the first build saw
+    os.utime(write_rollout(tmp_path / "archived_sessions", 1), ns=(STAMP + 10**9, STAMP + 10**9))
+    for _ in range(2):
+        build(index)
+        assert indexed(index) == [("session-1", said)]
+
+
 def test_the_same_session_in_both_folders_counts_once(index, tmp_path):
     write_rollout(tmp_path / "sessions", 1, "where do the tomatoes go", "and one more since")
     pack(write_rollout(tmp_path / "archived_sessions", 1, "where do the tomatoes go"))

@@ -141,7 +141,7 @@ def live_files():
     """Every live transcript as (tree, path). The plain file wins when both forms exist, as it does in Codex.
 
     Only within a folder. The same name in sessions/ and archived_sessions/ is
-    one session too, but either file can be the short one: see keep_fuller().
+    one session too, but either file can be the short one: see count_once().
     """
     found = {}
     for tree, root in TREES.items():
@@ -234,27 +234,30 @@ def index_file(conn, path, tree, archived=0, fh=None, label=None):
                      " VALUES(?,?,?,?,?,?,?,?)", (sid, proj, tree, ts, role, text, key, archived))
     conn.execute("INSERT OR REPLACE INTO files(path,mtime_ns,turns,indexed_at)"
                  " VALUES(?,?,?,datetime('now'))", (key, mt, len(turns)))
-    if fh is None: keep_fuller(conn, key, len(turns))
     return len(turns)
 
-def keep_fuller(conn, key, turns):
-    """Count a rollout once when it has been in both Codex folders, keeping the copy with more turns.
+def count_once(conn, live):
+    """Keep one copy, the one with the most turns, of each live rollout indexed under two folders.
 
     Codex moves a rollout to archived_sessions/ when it archives a thread, and
     has left a stub holding only the meta line under the old name (2026-11-19).
     A rollout's name holds its start time and session id, so the same name is
-    the same session. The losing copy keeps its `files` row, so it is not read
-    again while it is unchanged. A lone copy is never touched: for a session
-    that is gone from disk, the index is the only one left.
+    the same session. This runs after every file was read, so it compares what
+    each copy holds now. The losing copy's `files` row goes too: the next build
+    reads that file again and can choose it if the other one has changed.
+
+    A session with no file left on disk is not touched. The index is its only copy.
     """
-    name = os.path.basename(key)
-    if not name.startswith("rollout-"): return
-    others = conn.execute("SELECT path, turns FROM files WHERE path LIKE ? AND path != ? AND turns > 0"
-                          " AND path NOT LIKE 'archive:%'", ("%/" + name, key)).fetchall()
-    shorter = [key] if any(n > turns for _, n in others) else [path for path, _ in others]
-    for path in shorter:
-        conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
-        conn.execute("UPDATE files SET turns=0 WHERE path=?", (path,))
+    here = {plain_name(path) for _, path in live}
+    names = {os.path.basename(path) for path in here if os.path.basename(path).startswith("rollout-")}
+    copies = collections.defaultdict(list)
+    for path, turns in conn.execute("SELECT path, turns FROM files WHERE path NOT LIKE 'archive:%'"):
+        if os.path.basename(path) in names:
+            copies[os.path.basename(path)].append((turns, path in here, path))
+    for found in copies.values():
+        for turns, _, path in sorted(found)[:-1]:
+            if turns: conn.execute("DELETE FROM turns WHERE source_file=?", (path,))
+            conn.execute("DELETE FROM files WHERE path=?", (path,))
 
 def index_history(conn):
     """~/.claude/history.jsonl is the only record that predates surviving
@@ -331,6 +334,8 @@ def cmd_build(a):
                     unread[str(err)] += 1; continue
                 if n: files += 1; total += n
             conn.commit()
+        count_once(conn, live)
+        conn.commit()
     h = index_history(conn)
     if h: print(f"  indexed {h:,} prompts from history.jsonl (pre-transcript era)")
     total += h
