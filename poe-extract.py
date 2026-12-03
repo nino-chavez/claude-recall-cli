@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -89,6 +91,10 @@ NOISE_PREFIXES = (
     # on the user turn. It carries the parent agent's summary, not Nino's — 10
     # of its 11 rows scored as corrections.
     "<codex_delegation>",
+    # Codex's own follow-ups to a thread, and its voice mode, where a speech
+    # model writes the message.
+    "<heartbeat>",
+    "<realtime_delegation>",
     # Desktop-app sessions that start, message and wake each other. In the 30
     # days to 2026-12-02 the prompt hook attached "past Nino signals" to 227
     # prompts, and 158 of those prompts were <cross-session-message> envelopes.
@@ -309,6 +315,7 @@ def db_connect() -> sqlite3.Connection:
     needs_rebuild = _migrate_fts_tokenizer(conn)
     conn.executescript(SCHEMA_SQL)
     _migrate_source_provenance(conn)
+    _forget_unread_codex_rollouts(conn)
     if needs_rebuild:
         conn.execute("INSERT INTO voice_signals_fts(voice_signals_fts) VALUES('rebuild')")
         conn.commit()
@@ -327,6 +334,18 @@ def _migrate_source_provenance(conn: sqlite3.Connection) -> None:
                 "source_client TEXT NOT NULL DEFAULT 'claude'"
             )
     conn.commit()
+
+
+def _forget_unread_codex_rollouts(conn: sqlite3.Connection) -> None:
+    """Once per database, let catch-up read every Codex rollout again.
+
+    Until 2026-12-02 the reader knew only Codex's old event format. It found no
+    turns in a newer rollout and still advanced that file's watermark.
+    """
+    if _meta_get(conn, "codex_item_format") is None:
+        conn.execute("UPDATE ingest_watermark SET last_mtime_ns = 0 WHERE source_client = 'codex'")
+        _meta_set(conn, "codex_item_format", "read")
+        conn.commit()
 
 
 def phrase_hash(phrase: str) -> str:
@@ -383,23 +402,20 @@ def _read_cwd(session_file: Path) -> str | None:
             return None
         return None
     try:
-        with open(session_file, "r", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i > 20:  # bail if no cwd in early lines
-                    return None
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                payload = obj.get("payload")
-                cwd = obj.get("cwd")
-                if not cwd and isinstance(payload, dict):
-                    cwd = payload.get("cwd")
-                if cwd:
-                    return cwd
+        for line in _first_lines(session_file):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = obj.get("payload")
+            cwd = obj.get("cwd")
+            if not cwd and isinstance(payload, dict):
+                cwd = payload.get("cwd")
+            if cwd:
+                return cwd
     except OSError:
         return None
     return None
@@ -448,20 +464,17 @@ def transcript_source(session_file: Path) -> str:
         except (OSError, json.JSONDecodeError):
             pass
     try:
-        with open(session_file, "r", errors="replace") as stream:
-            for index, line in enumerate(stream):
-                if index > 20:
-                    break
-                if '"type":"session_meta"' in line or '"type": "session_meta"' in line:
-                    return "codex"
-                if '"type":"event_msg"' in line or '"type": "event_msg"' in line:
-                    return "codex"
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if obj.get("type") in {"user", "assistant"}:
-                    return "claude"
+        for line in _first_lines(session_file):
+            if '"type":"session_meta"' in line or '"type": "session_meta"' in line:
+                return "codex"
+            if '"type":"event_msg"' in line or '"type": "event_msg"' in line:
+                return "codex"
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") in {"user", "assistant"}:
+                return "claude"
     except OSError:
         pass
     return "unknown"
@@ -479,21 +492,18 @@ def session_id_for(session_file: Path) -> str:
             pass
     if source == "codex":
         try:
-            with open(session_file, "r", errors="replace") as stream:
-                for index, line in enumerate(stream):
-                    if index > 20:
-                        break
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("type") != "session_meta":
-                        continue
-                    payload = obj.get("payload")
-                    if isinstance(payload, dict):
-                        value = payload.get("id") or payload.get("session_id")
-                        if value:
-                            return str(value)
+            for line in _first_lines(session_file):
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") != "session_meta":
+                    continue
+                payload = obj.get("payload")
+                if isinstance(payload, dict):
+                    value = payload.get("id") or payload.get("session_id")
+                    if value:
+                        return str(value)
         except OSError:
             pass
         match = re.search(
@@ -506,21 +516,45 @@ def session_id_for(session_file: Path) -> str:
     return session_file.stem
 
 
+# launchd starts the scheduled worker with a PATH that has no Homebrew in it.
+ZSTD_FALLBACK_PATH = "/opt/homebrew/bin:/usr/local/bin"
+
+
+def _zstd() -> str | None:
+    return shutil.which("zstd") or shutil.which("zstd", path=ZSTD_FALLBACK_PATH)
+
+
+class UnreadableTranscript(Exception):
+    """A compressed transcript did not decode. Not an OSError on purpose: the
+    readers below take an OSError to mean "nothing here", and the watermark would
+    then say a file was read when none of it was."""
+
+
 def _read_lines(transcript: Path):
     """Yield lines from a transcript, including one Codex has compressed."""
     if transcript.suffix != ".zst":
         with open(transcript, "r", errors="replace") as stream:
             yield from stream
         return
+    command = _zstd()
+    if command is None:
+        raise UnreadableTranscript("the zstd command was not found")
     with subprocess.Popen(
-        ["zstd", "-dcq", "--", str(transcript)],
+        [command, "-dcq", "--", str(transcript)],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True, errors="replace",
     ) as decoder:
         try:
             yield from decoder.stdout
+            if decoder.wait() != 0:
+                raise UnreadableTranscript(f"zstd stopped with status {decoder.returncode}")
         finally:
             decoder.kill()  # a caller that stops early must not leave it running
+
+
+def _first_lines(transcript: Path):
+    """The opening lines, which is where a transcript says what it is."""
+    return itertools.islice(_read_lines(transcript), 21)
 
 
 # Codex writes one rollout per *agent*, not per conversation. 89% of the files
@@ -553,9 +587,7 @@ def codex_subagent_kind(session_file: Path) -> str | None:
         return _CODEX_SUBAGENT_CACHE[key]
     kind: str | None = None
     try:
-        for index, line in enumerate(_read_lines(session_file)):
-            if index > 20:
-                break
+        for line in _first_lines(session_file):
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
@@ -629,11 +661,149 @@ def _claude_message_text(obj: dict) -> str | None:
     return " ".join(texts) if texts else None
 
 
+# The records of a Codex rollout that hold prose or say how a turn started. The
+# rest is tool output and reasoning, most of the file, and is not worth parsing.
+CODEX_RECORDS = (
+    '"UserMessage"', '"AgentMessage"', '"task_started"',  # since September 2026
+    '"user_message"', '"agent_message"',                  # before that
+)
+
+# The Codex app puts what it attached above what he typed: the state of its
+# browser, then files and pasted text under headings. The last heading is his.
+CODEX_BROWSER_STATE = re.compile(
+    r"<in-app-browser-context\b.*?</in-app-browser-context>", re.DOTALL
+)
+CODEX_REQUEST_HEADING = re.compile(r"^## My request(?: for Codex)?:[ \t]*$", re.MULTILINE)
+CODEX_ATTACHMENT_HEADINGS = ("# Files mentioned by the user:", "# Files pasted by the user:")
+
+# Answers to question cards. One message can answer several.
+CODEX_CARD_REPLY = re.compile(
+    r"<send_user_message_question_reply>\s*(\[.*\])\s*</send_user_message_question_reply>",
+    re.DOTALL,
+)
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _codex_typed_parts(text: str, offered: dict[str, set[str]]):
+    """Yield `(question, text)` for what a person wrote in a Codex user message.
+
+    `question` is the card a part answers, or None for an ordinary message.
+    `offered` maps each card's question to the answers it suggested. Choosing
+    one sends back the agent's wording, so only an answer he wrote himself
+    counts. A reply names its card by the question; it carries no item id that
+    matches the card. For a question no card here asked, every suggestion counts.
+    """
+    text = CODEX_BROWSER_STATE.sub("", text).strip()
+    heading = CODEX_REQUEST_HEADING.search(text)
+    if heading and text.startswith("#"):
+        text = text[heading.end():].strip()
+    elif text.startswith(CODEX_ATTACHMENT_HEADINGS):
+        return
+    reply = CODEX_CARD_REPLY.match(text)
+    if not reply:
+        yield None, text
+        return
+    try:
+        answers = json.loads(reply[1])
+    except json.JSONDecodeError:
+        return
+    for entry in answers:
+        entry = _as_dict(entry)
+        answer = str(entry.get("answer") or "").strip()
+        question = str(entry.get("question") or "")
+        options = offered.get(question)
+        if options is None:
+            options = set().union(*offered.values())
+        if answer and answer not in options:
+            yield question, answer
+
+
+def _codex_program_opened(trigger: str, client_id: str) -> bool:
+    """True when a schedule or `codex queue` sent the message that opened a turn.
+
+    `codex queue` is how an agent in another session writes into a thread. Codex
+    records its message like a typed one. Its turn has the trigger "queue", which
+    the phone app also uses, but the command makes a UUIDv7 as client id and the
+    phone sends a UUIDv4. All 12 such turns up to 2026-12-02 match the time of a
+    `codex queue` call in a Claude session.
+    """
+    if trigger.startswith("automation_"):
+        return True
+    return trigger == "queue" and client_id[14:15] == "7"
+
+
+def _iter_codex_messages(session_file: Path):
+    """iter_transcript_messages for a Codex rollout, in either of its formats.
+
+    Two phases are added to Codex's own. A question card is "question", since it
+    is not an answer to anything. "answered" repeats the card's question just
+    before an answer to it, because other messages can come in between.
+
+    Nothing marks a message that Codex's composer suggested and he accepted with
+    Tab, so those count as typed.
+    """
+    offered: dict[str, set[str]] = {}
+    opened_by = ""  # how the turn started, until its first user message
+    for line in _read_lines(session_file):
+        if '"event_msg"' not in line or not any(kind in line for kind in CODEX_RECORDS):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = obj.get("payload")
+        if obj.get("type") != "event_msg" or not isinstance(payload, dict):
+            continue
+        timestamp = obj.get("timestamp", "")
+        kind = payload.get("type")
+        if kind == "task_started":
+            opened_by = str(_as_dict(payload.get("turn_attribution")).get("turn_trigger") or "")
+            continue
+        item = payload
+        text = payload.get("message")
+        if kind == "item_completed":
+            item = _as_dict(payload.get("item"))
+            kind = {"UserMessage": "user_message", "AgentMessage": "agent_message"}.get(item.get("type"))
+            if kind is None:
+                continue
+            text = "\n".join(
+                block["text"] for block in item.get("content") or []
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if kind == "agent_message":
+            phase = item.get("phase")
+            for card in item.get("questions") or []:
+                phase = "question"
+                card = _as_dict(card)
+                offered.setdefault(str(card.get("title") or ""), set()).update(
+                    str(option).strip() for option in card.get("options") or []
+                )
+            yield timestamp, "assistant", phase, text
+        elif kind == "user_message":
+            trigger, opened_by = opened_by, ""
+            if _codex_program_opened(trigger, str(item.get("client_id") or "")):
+                continue
+            for question, typed in _codex_typed_parts(text, offered):
+                if question is not None:
+                    yield timestamp, "assistant", "answered", question
+                yield timestamp, "user", None, typed
+
+
 def iter_transcript_messages(session_file: Path):
     """Yield normalized `(timestamp, role, phase, text)` message events."""
     source = transcript_source(session_file)
-    if source == "codex" and codex_subagent_kind(session_file):
-        # Not Nino's voice. See codex_subagent_kind.
+    if source == "codex":
+        if codex_subagent_kind(session_file):
+            return  # Not Nino's voice. See codex_subagent_kind.
+        try:
+            yield from _iter_codex_messages(session_file)
+        except OSError:
+            pass
         return
     if source == "gemini":
         try:
@@ -658,32 +828,11 @@ def iter_transcript_messages(session_file: Path):
     try:
         with open(session_file, "r", errors="replace") as stream:
             for line in stream:
-                # Codex tool outputs can be enormous. Only event_msg records contain
-                # the human and agent prose this corpus is allowed to ingest.
-                if source == "codex" and (
-                    '"type":"event_msg"' not in line
-                    and '"type": "event_msg"' not in line
-                ):
-                    continue
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 timestamp = obj.get("timestamp", "")
-                if source == "codex":
-                    payload = obj.get("payload")
-                    if obj.get("type") != "event_msg" or not isinstance(payload, dict):
-                        continue
-                    event_type = payload.get("type")
-                    text = payload.get("message")
-                    if not isinstance(text, str) or not text.strip():
-                        continue
-                    if event_type == "user_message":
-                        yield timestamp, "user", None, text
-                    elif event_type == "agent_message":
-                        yield timestamp, "assistant", payload.get("phase"), text
-                    continue
-
                 event_type = obj.get("type")
                 if event_type not in {"user", "assistant"}:
                     continue
@@ -895,6 +1044,9 @@ def iter_pairs(session_file: Path):
     source = transcript_source(session_file)
     for timestamp, role, phase, text in iter_transcript_messages(session_file):
         if role == "assistant":
+            if phase in ("question", "answered"):
+                # The next reply answers a question card, not the last final answer.
+                pending_assistant = None
             # Commentary is useful as correction context, but it is not a
             # completed response shape and must not become a positive exemplar.
             if source == "codex" and phase != "final_answer":
@@ -1068,6 +1220,14 @@ def _meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
+def _watermark_key(jf: Path) -> str:
+    """The path a file is tracked under. Codex compresses a rollout in place and
+    keeps its modification time, so both forms share one entry and the content is
+    not read again."""
+    path = str(jf)
+    return path[:-len(".zst")] if path.endswith(".jsonl.zst") else path
+
+
 def _ingest_file(conn: sqlite3.Connection, jf: Path) -> tuple[int, int]:
     """Ingest one session file if its mtime exceeds the watermark.
     Returns (signals_seen, signals_or_validated_inserted). No-op if current.
@@ -1077,19 +1237,34 @@ def _ingest_file(conn: sqlite3.Connection, jf: Path) -> tuple[int, int]:
         mtime_ns = jf.stat().st_mtime_ns
     except FileNotFoundError:
         return (0, 0)
-    path_str = str(jf)
-    source_client = transcript_source(jf)
+    path_str = _watermark_key(jf)
     if _watermark_get(conn, path_str) >= mtime_ns:
         return (0, 0)
-    records = _extract_from_file(jf)
+    records: list[dict] = []
+    validated: list[dict] = []
+    try:
+        source_client = transcript_source(jf)
+        # Most Codex rollouts are agent runs. One look at the header settles those.
+        if source_client != "codex" or not codex_subagent_kind(jf):
+            records = _extract_from_file(jf)
+            validated = _extract_validated_from_file(jf)
+    except UnreadableTranscript as error:
+        print(f"  not read, will try again: {jf.name}: {error}", file=sys.stderr)
+        return (0, 0)
     inserted = _upsert_signals(conn, records)
-    validated = _extract_validated_from_file(jf)
     v_inserted = _upsert_validated(conn, validated)
     _watermark_set(conn, path_str, mtime_ns, source_client)
     conn.commit()
     # Roll validated inserts into the "anything changed?" count so catchup
     # rebuilds stack.md when only reverse-Poe data is new.
     return (len(records) + len(validated), inserted + v_inserted)
+
+
+def _codex_rollouts(folder: Path, pattern: str = "*") -> list[Path]:
+    """Rollouts under a Codex folder, both plain and compressed."""
+    if not folder.exists():
+        return []
+    return [p for p in folder.rglob(f"{pattern}.jsonl*") if p.name.endswith((".jsonl", ".jsonl.zst"))]
 
 
 def _iter_session_files(
@@ -1101,10 +1276,16 @@ def _iter_session_files(
             if proj_dir.is_dir():
                 files.extend(proj_dir.glob("*.jsonl"))
     if include_codex:
-        if CODEX_SESSIONS_DIR.exists():
-            files.extend(CODEX_SESSIONS_DIR.rglob("*.jsonl"))
-        if CODEX_ARCHIVED_SESSIONS_DIR.exists():
-            files.extend(CODEX_ARCHIVED_SESSIONS_DIR.glob("*.jsonl"))
+        rollouts = _codex_rollouts(CODEX_SESSIONS_DIR) + _codex_rollouts(CODEX_ARCHIVED_SESSIONS_DIR)
+        if _zstd() is None:
+            packed = [p for p in rollouts if p.suffix == ".zst"]
+            rollouts = [p for p in rollouts if p.suffix != ".zst"]
+            if packed:
+                print(
+                    f"zstd was not found: {len(packed)} compressed Codex rollouts not checked",
+                    file=sys.stderr,
+                )
+        files.extend(rollouts)
     if include_gemini and GEMINI_SESSIONS_DIR.exists():
         files.extend(GEMINI_SESSIONS_DIR.glob("*/chats/session-*.json"))
     return sorted(set(files))
@@ -1303,7 +1484,7 @@ def build_retention_report(
     }
     covered: list[dict] = []
 
-    transcripts = sorted(archive_dir.glob("*.jsonl")) if archive_exists else []
+    transcripts = sorted(_codex_rollouts(archive_dir)) if archive_exists else []
     for transcript in transcripts:
         try:
             stat = transcript.stat()
@@ -1313,7 +1494,7 @@ def build_retention_report(
 
         row = conn.execute(
             "SELECT last_mtime_ns FROM ingest_watermark WHERE session_path = ?",
-            (str(transcript),),
+            (_watermark_key(transcript),),
         ).fetchone()
         watermark_ns = int(row[0]) if row else 0
         age_seconds = max(0.0, reference.timestamp() - stat.st_mtime)
@@ -1383,11 +1564,10 @@ def _resolve_queued_transcript(entry: dict) -> Path | None:
     session_id = str(entry.get("session_id") or "").strip()
     if source_client != "codex" or not session_id:
         return None
-    candidates: list[Path] = []
-    if CODEX_SESSIONS_DIR.exists():
-        candidates.extend(CODEX_SESSIONS_DIR.rglob(f"*{session_id}*.jsonl"))
-    if CODEX_ARCHIVED_SESSIONS_DIR.exists():
-        candidates.extend(CODEX_ARCHIVED_SESSIONS_DIR.glob(f"*{session_id}*.jsonl"))
+    candidates = [
+        path for folder in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR)
+        for path in _codex_rollouts(folder, f"*{session_id}*")
+    ]
     return max(candidates, key=lambda item: item.stat().st_mtime_ns) if candidates else None
 
 

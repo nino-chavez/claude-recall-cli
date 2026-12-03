@@ -83,6 +83,8 @@ miner, extend this one instead.
 
 `poe-extract.py` mines human turns from Claude Code and Codex sessions to build a queryable corpus of how you actually think, correct, and push back. Signals (corrections, preferences, rationale, rejections, declarations, approvals) are stored in the same `recall.db` under `voice_signals` + FTS5 with `source_client` provenance. A turn counts as yours only if the transcript does not say a program sent it: Codex subagents and `codex exec` workers, messages from other Claude sessions, scheduled runs, skill bodies and hook feedback are skipped.
 
+Codex rollouts are read in both formats: `user_message` events before September 2026 and `item_completed` items since. From a Codex message only the text under `## My request:` is kept; the browser state, file list and pasted-text titles above it are the app's. A question-card answer counts only when you wrote it; picking one of the offered options does not. A turn that `codex queue` or an automation opened is skipped. Nothing marks a composer suggestion accepted with Tab, so those count as typed. Compressed rollouts (`.jsonl.zst`) need the `zstd` command, which is also looked for in `/opt/homebrew/bin` and `/usr/local/bin` because launchd's PATH has neither. A rollout that does not decode is reported and retried on the next run rather than marked as read.
+
 | Command | Description |
 |---------|-------------|
 | `python3 poe-extract.py init` | Ensure the `voice_signals` schema exists in `recall.db` |
@@ -169,7 +171,7 @@ Review and trust newly added hooks through Codex's `/hooks` interface. A practic
 1. Close out substantive tasks before archiving them.
 2. Keep canonical project truth in the owning repository and reusable procedures in `recall.db`; do not create recap files for chronology alone.
 3. Let `SessionEnd` enqueue the transcript and let the launchd worker advance its watermark.
-4. Keep a short grace window for archived raw transcripts, then delete only files whose exact path and current modification time remain covered by `ingest_watermark`.
+4. Keep a short grace window for archived raw transcripts, then delete only files whose exact path and current modification time remain covered by `ingest_watermark`. A compressed rollout is covered under its name without `.zst`, because Codex keeps the modification time when it compresses one.
 5. Keep active task transcripts. Prune disposable build artifacts in Codex worktrees independently; they are not session memory.
 
 Run `python3 poe-extract.py retention-report --grace-days 7` before any transcript cleanup. The report separates covered, recent, uncovered, and changed files. It always returns `deletion_authorized: false`; a watermark proves that bytes were ingested, not that the session's durable lessons were promoted.
